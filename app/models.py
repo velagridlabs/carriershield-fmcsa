@@ -455,19 +455,67 @@ class BatchRequest(BaseModel):
     """USDOT / MC numbers as a list, pasted text (lines or a CSV/TSV table), or both.
 
     Each list entry may be a messy identifier (``"USDOT#264184"``, ``"MC-133655"``,
-    ``264184``) or a whole CSV line. Up to 20 distinct carriers per run.
+    ``264184``) or a whole CSV line. Up to 20 distinct carriers per run without a key;
+    the per-key limit is checked by the route.
     """
 
     dot_numbers: list[StrictStr | StrictInt | StrictFloat] | None = Field(
         default=None, max_length=500
     )
-    text: str | None = Field(default=None, max_length=60000)
+    text: str | None = Field(default=None, max_length=250_000)
 
     @model_validator(mode="after")
     def _require_input(self) -> "BatchRequest":
         if not self.dot_numbers and not (self.text and self.text.strip()):
             raise ValueError("Provide dot_numbers (a list) or text (pasted lines or CSV).")
         return self
+
+
+class WatchlistAddRequest(BatchRequest):
+    """Carriers to watch: the same messy USDOT / MC inputs as a batch."""
+
+
+class WebhookRequest(BaseModel):
+    """``url: null`` (or an empty string) turns webhook alerts off."""
+
+    url: str | None = Field(max_length=500)
+
+
+class AccountResponse(BaseModel):
+    key_id: str
+    label: str
+    tier: str
+    api_requests_per_minute: int
+    batch_requests_per_minute: int
+    batch_max_carriers: int
+    watchlist_count: int
+    watchlist_limit: int
+    webhook_url: str | None = None
+    alert_email: str | None = None
+
+
+class WatchlistItem(BaseModel):
+    dot_number: str
+    legal_name: str | None = None
+    added_at: str
+    # None until the first check: changes are reported only against an earlier observation.
+    last_checked_at: str | None = None
+
+
+class WatchlistResponse(BaseModel):
+    count: int
+    limit: int
+    carriers: list[WatchlistItem] = Field(default_factory=list)
+
+
+class WatchlistAddResponse(BaseModel):
+    added: list[str] = Field(default_factory=list)
+    already_watched: list[str] = Field(default_factory=list)
+    not_found: list[str] = Field(default_factory=list)
+    invalid: list[str] = Field(default_factory=list)
+    resolved_dockets: dict[str, str] = Field(default_factory=dict)
+    count: int
+    limit: int
 
 
 class BatchResponse(BaseModel):

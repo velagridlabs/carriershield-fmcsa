@@ -72,7 +72,7 @@
             <a href="/api/v1/carrier/{{ carrier.dot_number }}" download="usdot-{{ carrier.dot_number }}.json" class="btn btn-solid btn-sm">
               <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 19.5h14"/></svg>Export JSON
             </a>
-            <a href="#watchlist" class="btn btn-secondary btn-sm">Watchlist (planned)</a>
+            <a href="#watchlist" class="btn btn-secondary btn-sm">Watchlist{{ "" if pro_live else " (planned)" }}</a>
             <a href="/batch" class="btn btn-secondary btn-sm">Batch check</a>
           </div>
         </div>
@@ -620,6 +620,19 @@
     </div>
     {% endif %}
 
+    {% if pro_live %}
+    <div class="watch-panel" id="watchlist">
+      <div class="watch-copy">
+        <span class="eyebrow">Pro watchlist</span>
+        <h2>Monitor USDOT {{ carrier.dot_number }}</h2>
+        <p>Get a webhook or email when a later check finds <strong>{{ carrier.legal_name }}</strong> with a changed status, insurance, authority, out-of-service order, MCS-150 or contact details.</p>
+      </div>
+      <div class="form-stack watch-cta">
+        <p>With a Pro API key, send <span class="mono">{"dot_numbers": ["{{ carrier.dot_number }}"]}</span> to <span class="mono">POST /api/v1/watchlist</span>.</p>
+        <a class="btn btn-solid btn-block" href="/#pro-access">Get Pro</a>
+      </div>
+    </div>
+    {% else %}
     <div class="watch-panel" id="watchlist">
       <div class="watch-copy">
         <span class="eyebrow">Pro watchlist · planned</span>
@@ -648,6 +661,7 @@
         <p class="micro-trust mono">No card · nothing billed</p>
       </form>
     </div>
+    {% endif %}
 
     <div class="disclaimer-box">
       <strong>Legal disclaimer:</strong> {{ risk.disclaimer }}

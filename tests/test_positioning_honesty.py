@@ -2,9 +2,10 @@
 
 What is live in Public Beta: instant USDOT/MC lookup, the 20-row batch with full
 supplemental screening, the free public REST API and the open-source MCP server.
-Pro (500-carrier batches, automated watchlist alerts, paid API keys with an SLA) is
-not built, so every mention must be framed as Waitlist / Planned and nothing may
-offer checkout or promise access. See docs/VALUE_AND_POSITIONING.md (niche-catalogs).
+Pro (500-carrier batches, automated watchlist alerts, paid API keys) is built (T-004) but
+not on sale, so by default every mention must be framed as Waitlist / Planned and nothing
+may offer checkout or promise access. The live copy needs PRO_CHECKOUT_URL and
+API_KEY_PEPPER together (tests/test_pro_access.py). See docs/VALUE_AND_POSITIONING.md (niche-catalogs).
 """
 
 from __future__ import annotations
@@ -86,6 +87,11 @@ def _assert_honest(text: str, where: str) -> None:
         )
 
 
+def _without_purchase_setting(source: str) -> str:
+    """Drop the setting's own name; any other use of the banned word still fails."""
+    return re.sub(r"pro_checkout_url", "", source, flags=re.I)
+
+
 def _get_all() -> dict[str, str]:
     client, _ = _build_test_client()
     with client:
@@ -146,7 +152,7 @@ def test_batch_and_carrier_pages_label_pro_as_planned(rendered: dict[str, str]) 
 
 def test_llms_txt_lists_live_and_planned_separately(rendered: dict[str, str]) -> None:
     txt = rendered["/llms.txt"]
-    live, _, planned = txt.partition("Planned (Pro waitlist; not built yet and nothing is billed):")
+    live, _, planned = txt.partition("Planned (Pro waitlist; not live yet and nothing is billed):")
     assert planned, "llms.txt must have a Planned section"
     live = live.split("## Availability (Public Beta)", 1)[1]
     for item in ("USDOT / MC carrier lookup", "up to 20 carriers", "Free public REST API", "Open-source MCP server"):
@@ -174,15 +180,15 @@ def test_lead_api_is_a_waitlist_without_checkout() -> None:
 
 def test_static_sources_and_readme_are_honest() -> None:
     readme = (ROOT / "README.md").read_text()
-    _assert_honest(readme, "README.md")
-    assert "| Live now (Public Beta, free) | Planned (Pro waitlist, not built, not billed) |" in readme
+    _assert_honest(_without_purchase_setting(readme), "README.md")
+    assert "| Live now (Public Beta, free) | Planned (Pro waitlist, not live, not billed) |" in readme
     for rel in ("app/static/app.js", "app/main.py", "app/config.py", "app/models.py"):
-        src = (ROOT / rel).read_text().lower()
+        src = _without_purchase_setting((ROOT / rel).read_text()).lower()
         assert "checkout" not in src, rel
         for phrase in BANNED_WRAPPER_PHRASES:
             assert phrase not in src, (rel, phrase)
     for tpl in sorted((ROOT / "app" / "templates").glob("*.html")):
-        src = tpl.read_text().lower()
+        src = _without_purchase_setting(tpl.read_text()).lower()
         assert "checkout" not in src, tpl.name
         for phrase in BANNED_WRAPPER_PHRASES + BANNED_OVERCLAIMS:
             assert phrase not in src, (tpl.name, phrase)

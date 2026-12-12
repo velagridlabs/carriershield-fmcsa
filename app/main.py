@@ -15,8 +15,9 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 import jinja2
-from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, Security, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.security import APIKeyHeader
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from markupsafe import Markup
@@ -24,6 +25,8 @@ from pydantic import ValidationError
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
+from app.alerts import WebhookURLError, validate_webhook_url
+from app.api_keys import ApiKeyRecord, ApiKeyStore
 from app.config import Settings, get_settings
 from app.db import Database, TokenBucketRateLimiter, hash_ip
 from app.field_study import DEFAULT_PRESET, presets_for, tiers_attr, void_codes_attr
@@ -45,6 +48,7 @@ from app.identifiers import (
     parse_identifier,
 )
 from app.models import (
+    AccountResponse,
     BatchRequest,
     BatchResponse,
     CarrierHistory,
@@ -57,6 +61,11 @@ from app.models import (
     LeadResponse,
     SearchResponse,
     SearchResultItem,
+    WatchlistAddRequest,
+    WatchlistAddResponse,
+    WatchlistItem,
+    WatchlistResponse,
+    WebhookRequest,
 )
 from app.pseo import (
     HUB_PAGE_SIZE,
@@ -73,6 +82,7 @@ from app.pseo import (
     parse_page_number,
 )
 from app.risk_engine import RISK_DISCLAIMER
+from app.watchlist import WatchlistFullError, WatchlistStore
 
 BASE_DIR = Path(__file__).resolve().parent
 TEMPLATES_DIR = BASE_DIR / "templates"
@@ -89,6 +99,8 @@ US_STATES: tuple[str, ...] = (
 
 # Largest legitimate request is a 20-carrier batch (pasted or a small CSV) or a lead form.
 MAX_REQUEST_BODY_BYTES = 64 * 1024
+# A 500-row pasted table, accepted only on the batch API with an X-API-Key header.
+MAX_KEYED_BATCH_BODY_BYTES = 256 * 1024
 MAX_BATCH_CARRIERS = 20
 MAX_INVALID_LISTED = 50
 
@@ -171,8 +183,10 @@ def _build_templates() -> Jinja2Templates:
     return Jinja2Templates(env=env)
 
 
-def _lead_message(dot_number: str | None) -> str:
-    """Waitlist acknowledgement. Pro is planned, not live, so never promise access or billing."""
+def _lead_message(dot_number: str | None, *, pro_live: bool = False) -> str:
+    """Waitlist acknowledgement. Unless Pro is on sale here, never promise access or billing."""
+    if pro_live:
+        return "Thanks, we have your request and will email you about CarrierShield Pro."
     if dot_number:
         return (
             f"You're on the waitlist for USDOT {dot_number}. Automated watchlist alerts are planned and "
@@ -234,9 +248,10 @@ def _rate_limit_key(client_ip: str) -> str:
 class BodySizeLimitMiddleware:
     """Reject oversized request bodies before any parser buffers them into memory."""
 
-    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+    def __init__(self, app: ASGIApp, max_bytes: int, keyed_batch_max_bytes: int = 0) -> None:
         self.app = app
         self.max_bytes = max_bytes
+        self.keyed_batch_max_bytes = max(max_bytes, keyed_batch_max_bytes)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -244,8 +259,12 @@ class BodySizeLimitMiddleware:
             return
 
         too_large = PlainTextResponse("Request body too large.", status_code=413)
-        declared = dict(scope["headers"]).get(b"content-length", b"")
-        if declared.isdigit() and int(declared) > self.max_bytes:
+        headers = dict(scope["headers"])
+        max_bytes = self.max_bytes
+        if scope["path"] == "/api/v1/batch" and headers.get(b"x-api-key"):
+            max_bytes = self.keyed_batch_max_bytes
+        declared = headers.get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > max_bytes:
             await too_large(scope, receive, send)
             return
 
@@ -257,7 +276,7 @@ class BodySizeLimitMiddleware:
                 return
             body.extend(message.get("body", b""))
             more_body = message.get("more_body", False)
-            if len(body) > self.max_bytes:
+            if len(body) > max_bytes:
                 await too_large(scope, receive, send)
                 return
 
@@ -332,7 +351,7 @@ def _parse_batch_textarea(raw_text: str) -> list[str]:
     return [ident.label for ident in parse_batch_text(raw_text).identifiers]
 
 
-def _batch_input_error(parsed: ParsedBatch) -> str | None:
+def _batch_input_error(parsed: ParsedBatch, limit: int = MAX_BATCH_CARRIERS) -> str | None:
     """Why a parsed batch cannot run, naming what could not be read; None when it can."""
     if not parsed.identifiers:
         if parsed.invalid:
@@ -343,10 +362,11 @@ def _batch_input_error(parsed: ParsedBatch) -> str | None:
                 "Enter USDOT numbers (e.g. 264184 or USDOT# 264184) or dockets (e.g. MC-133655)."
             )
         return "Please enter at least 1 USDOT or MC number to screen."
-    if len(parsed.identifiers) > MAX_BATCH_CARRIERS:
+    if len(parsed.identifiers) > limit:
         return (
             f"You submitted {len(parsed.identifiers)} distinct carriers. "
-            f"Free batch screening is limited to {MAX_BATCH_CARRIERS} per run."
+            f"{'Free batch screening' if limit == MAX_BATCH_CARRIERS else 'Batch screening with this key'}"
+            f" is limited to {limit} per run."
         )
     return None
 
@@ -438,6 +458,24 @@ def create_app(
             "IP_HASH_SALT is a public default; set a random value so stored IP hashes cannot be reversed."
         )
     templates = _build_templates()
+    templates.env.globals["pro_live"] = cfg.pro_live
+    templates.env.globals["pro_checkout_url"] = cfg.pro_checkout_url if cfg.pro_live else ""
+    # Advertised limits come from the settings that enforce them.
+    templates.env.globals["pro_batch_max"] = cfg.pro_batch_max_carriers
+    templates.env.globals["pro_api_rpm"] = cfg.rate_limit_pro_api_rpm
+    api_keys = ApiKeyStore(database, cfg.api_key_pepper)
+    watchlists = WatchlistStore(database)
+    large_batches: set[str] = set()  # key_ids with a >20-carrier batch in flight
+    # Documented (and shown in /docs) only where keys can actually be used.
+    key_docs = (
+        [Security(APIKeyHeader(name="X-API-Key", auto_error=False, description="Pro API key"))]
+        if cfg.api_keys_enabled
+        else []
+    )
+    if cfg.pro_checkout_url and not cfg.api_keys_enabled:
+        logging.getLogger(__name__).warning(
+            "PRO_CHECKOUT_URL is set but API_KEY_PEPPER is not; Pro stays labelled as a waitlist."
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -466,10 +504,15 @@ def create_app(
     app.state.db = database
     app.state.fmcsa = client
     app.state.rate_limiter = limiter
+    app.state.api_keys = api_keys
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     # Added first so the security-headers middleware below also wraps its 413 responses.
-    app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_REQUEST_BODY_BYTES)
+    app.add_middleware(
+        BodySizeLimitMiddleware,
+        max_bytes=MAX_REQUEST_BODY_BYTES,
+        keyed_batch_max_bytes=MAX_KEYED_BATCH_BODY_BYTES,
+    )
 
     @app.get("/favicon.ico", include_in_schema=False)
     async def favicon() -> FileResponse:
@@ -498,15 +541,46 @@ def create_app(
                 response.headers["Cache-Control"] = "public, max-age=300"
         return response
 
-    def _enforce_rate_limit(request: Request, bucket: str, rpm: int) -> None:
-        client_ip = _get_client_ip(request, cfg)
-        allowed, _remaining, retry_after = limiter.check(bucket, _rate_limit_key(client_ip), rpm)
+    def _enforce_rate_limit(
+        request: Request, bucket: str, rpm: int, *, key: ApiKeyRecord | None = None
+    ) -> None:
+        """Per API key when one was presented (and validated), otherwise per client IP."""
+        client = f"key:{key.key_id}" if key else _rate_limit_key(_get_client_ip(request, cfg))
+        allowed, _remaining, retry_after = limiter.check(bucket, client, rpm)
         if not allowed:
             raise HTTPException(
                 status_code=429,
                 detail="Rate limit exceeded. Please wait briefly before retrying.",
                 headers={"Retry-After": str(retry_after)},
             )
+
+    def _api_key(request: Request) -> ApiKeyRecord | None:
+        """The caller's key, or None when no X-API-Key was sent.
+
+        A key that is wrong, revoked or not usable on this server is an error: falling back
+        to the free tier silently would hide it from the customer.
+        """
+        raw = request.headers.get("x-api-key")
+        if raw is None:
+            return None
+        record = api_keys.verify(raw)
+        if record is None:
+            _enforce_rate_limit(request, "api_key_rejected", cfg.rate_limit_api_rpm)
+            raise HTTPException(status_code=401, detail="Invalid or revoked API key.")
+        return record
+
+    def _require_api_key(request: Request, response: Response) -> ApiKeyRecord:
+        key = _api_key(request)
+        if key is None:
+            raise HTTPException(status_code=401, detail="This endpoint needs an X-API-Key header.")
+        _enforce_rate_limit(request, "api_account", cfg.rate_limit_pro_api_rpm, key=key)
+        response.headers["Cache-Control"] = "no-store"
+        return key
+
+    def _limit_api(request: Request, bucket: str) -> None:
+        key = _api_key(request)
+        rpm = cfg.rate_limit_pro_api_rpm if key else cfg.rate_limit_api_rpm
+        _enforce_rate_limit(request, bucket, rpm, key=key)
 
     def _render_error(
         request: Request,
@@ -562,9 +636,14 @@ def create_app(
             ),
         )
 
-    @app.get("/api/v1/carrier/{dot_number}", response_model=CarrierResponse, tags=["Carriers"])
+    @app.get(
+        "/api/v1/carrier/{dot_number}",
+        response_model=CarrierResponse,
+        tags=["Carriers"],
+        dependencies=key_docs,
+    )
     async def api_get_carrier(dot_number: str, request: Request) -> CarrierResponse:
-        _enforce_rate_limit(request, "api_carrier", cfg.rate_limit_api_rpm)
+        _limit_api(request, "api_carrier")
         try:
             return await client.get_carrier(await client.resolve_identifier(dot_number))
         except FMCSAValidationError as exc:
@@ -574,14 +653,16 @@ def create_app(
         except FMCSAUpstreamError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.get("/api/v1/search", response_model=SearchResponse, tags=["Carriers"])
+    @app.get(
+        "/api/v1/search", response_model=SearchResponse, tags=["Carriers"], dependencies=key_docs
+    )
     async def api_search_carriers(
         request: Request,
         q: str = Query(..., min_length=2, max_length=80, description="USDOT number (any form, e.g. USDOT#264184), MC docket (MC-133655) or carrier name"),
         state: str | None = Query(default=None, max_length=2, description="Optional 2-letter state code"),
         limit: int = Query(default=20, ge=1, le=50, description="Max results (1-50)"),
     ) -> SearchResponse:
-        _enforce_rate_limit(request, "api_search", cfg.rate_limit_api_rpm)
+        _limit_api(request, "api_search")
         try:
             items, cached = await client.search_carriers(q, state=state, limit=limit)
             clean_state = state.strip().upper() if state and state.strip() else None
@@ -606,19 +687,39 @@ def create_app(
         except FMCSAUpstreamError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    @app.post("/api/v1/batch", response_model=BatchResponse, tags=["Carriers"])
+    @app.post(
+        "/api/v1/batch", response_model=BatchResponse, tags=["Carriers"], dependencies=key_docs
+    )
     async def api_batch_carriers(payload: BatchRequest, request: Request) -> BatchResponse:
-        _enforce_rate_limit(request, "api_batch", cfg.rate_limit_batch_rpm)
+        key = _api_key(request)
+        _enforce_rate_limit(
+            request,
+            "api_batch",
+            cfg.rate_limit_pro_batch_rpm if key else cfg.rate_limit_batch_rpm,
+            key=key,
+        )
+        limit = cfg.pro_batch_max_carriers if key else MAX_BATCH_CARRIERS
         parsed = merge_batches(
             parse_batch_entries(list(payload.dot_numbers or [])),
             parse_batch_text(payload.text or ""),
         )
-        problem = _batch_input_error(parsed)
+        problem = _batch_input_error(parsed, limit)
         if problem:
             raise HTTPException(status_code=422, detail=problem)
+        large = key is not None and len(parsed.identifiers) > MAX_BATCH_CARRIERS
+        if large and key.key_id in large_batches:
+            raise HTTPException(
+                status_code=429,
+                detail=f"This key already has a batch of more than {MAX_BATCH_CARRIERS} carriers running.",
+                headers={"Retry-After": "10"},
+            )
+        if large:
+            large_batches.add(key.key_id)
         try:
             results, not_found, resolved, unchecked = await client.screen_batch(
-                parsed.identifiers
+                parsed.identifiers,
+                max_carriers=limit,
+                deadline_seconds=cfg.pro_batch_deadline_seconds if large else None,
             )
             return _batch_response(
                 results, not_found, parsed=parsed, resolved=resolved, not_checked=unchecked
@@ -627,6 +728,160 @@ def create_app(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FMCSAUpstreamError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        finally:
+            if large:
+                large_batches.discard(key.key_id)
+
+    # ----- API-key endpoints (listed in /docs only when keys are enabled here)
+
+    @app.get(
+        "/api/v1/account",
+        response_model=AccountResponse,
+        tags=["Account"],
+        dependencies=key_docs,
+        include_in_schema=cfg.api_keys_enabled,
+    )
+    async def api_account(request: Request, response: Response) -> AccountResponse:
+        """Limits and alert channels of the calling key."""
+        return _account(_require_api_key(request, response))
+
+    def _account(key: ApiKeyRecord) -> AccountResponse:
+        return AccountResponse(
+            key_id=key.key_id,
+            label=key.label,
+            tier=key.tier,
+            api_requests_per_minute=cfg.rate_limit_pro_api_rpm,
+            batch_requests_per_minute=cfg.rate_limit_pro_batch_rpm,
+            batch_max_carriers=cfg.pro_batch_max_carriers,
+            watchlist_count=watchlists.count(key.key_id),
+            watchlist_limit=cfg.watchlist_max_per_key,
+            webhook_url=key.webhook_url or None,
+            alert_email=key.alert_email or None,
+        )
+
+    @app.put(
+        "/api/v1/account/webhook",
+        response_model=AccountResponse,
+        tags=["Account"],
+        dependencies=key_docs,
+        include_in_schema=cfg.api_keys_enabled,
+    )
+    async def api_set_webhook(
+        payload: WebhookRequest, request: Request, response: Response
+    ) -> AccountResponse:
+        """Set or clear the https URL that receives signed watchlist alerts."""
+        key = _require_api_key(request, response)
+        url = (payload.url or "").strip()
+        if url:
+            try:
+                url = validate_webhook_url(url)
+            except WebhookURLError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+        api_keys.set_webhook_url(key.key_id, url)
+        return _account(api_keys.get(key.key_id) or key)
+
+    @app.get(
+        "/api/v1/watchlist",
+        response_model=WatchlistResponse,
+        tags=["Watchlist"],
+        dependencies=key_docs,
+        include_in_schema=cfg.api_keys_enabled,
+    )
+    async def api_watchlist(request: Request, response: Response) -> WatchlistResponse:
+        """Carriers watched by the calling key, with the time each was last checked."""
+        key = _require_api_key(request, response)
+        entries = watchlists.entries(key.key_id)
+        return WatchlistResponse(
+            count=len(entries),
+            limit=cfg.watchlist_max_per_key,
+            carriers=[
+                WatchlistItem(
+                    dot_number=e.dot_number,
+                    legal_name=e.legal_name,
+                    added_at=e.added_at,
+                    last_checked_at=e.last_checked_at,
+                )
+                for e in entries
+            ],
+        )
+
+    @app.post(
+        "/api/v1/watchlist",
+        response_model=WatchlistAddResponse,
+        tags=["Watchlist"],
+        dependencies=key_docs,
+        include_in_schema=cfg.api_keys_enabled,
+    )
+    async def api_watchlist_add(
+        payload: WatchlistAddRequest, request: Request, response: Response
+    ) -> WatchlistAddResponse:
+        """Watch carriers. Alerts cover changes recorded after a carrier was added."""
+        key = _require_api_key(request, response)
+        parsed = merge_batches(
+            parse_batch_entries(list(payload.dot_numbers or [])),
+            parse_batch_text(payload.text or ""),
+        )
+        if len(parsed.identifiers) > cfg.watchlist_max_per_key:
+            raise HTTPException(
+                status_code=422, detail=f"This key can watch {cfg.watchlist_max_per_key} carriers."
+            )
+        problem = _batch_input_error(parsed, cfg.watchlist_max_per_key)
+        if problem:
+            raise HTTPException(status_code=422, detail=problem)
+        dockets = [i for i in parsed.identifiers if i.kind == "docket"]
+        resolved: dict[str, str] = {}
+        not_found: list[str] = []
+        dots: list[str] = []
+        try:
+            for start in range(0, len(dockets), MAX_BATCH_CARRIERS):
+                part = dockets[start : start + MAX_BATCH_CARRIERS]
+                matches, _ = await client.resolve_dockets(part)
+                for ident in part:
+                    ranked = matches.get(ident.label) or []
+                    if ranked:
+                        resolved[ident.label] = validate_dot_number(str(ranked[0].get("dot_number")))
+                    else:
+                        not_found.append(ident.label)
+            for ident in parsed.identifiers:
+                dot = (
+                    validate_dot_number(ident.number)
+                    if ident.kind == "dot"
+                    else resolved.get(ident.label)
+                )
+                if dot and dot not in dots:
+                    dots.append(dot)
+            added = watchlists.add(key.key_id, dots, limit=cfg.watchlist_max_per_key)
+        except (FMCSAValidationError, WatchlistFullError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except FMCSAUpstreamError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        new = set(added)
+        return WatchlistAddResponse(
+            added=added,
+            already_watched=[d for d in dots if d not in new],
+            not_found=not_found,
+            invalid=parsed.invalid[:MAX_INVALID_LISTED],
+            resolved_dockets=resolved,
+            count=watchlists.count(key.key_id),
+            limit=cfg.watchlist_max_per_key,
+        )
+
+    @app.delete(
+        "/api/v1/watchlist/{dot_number}",
+        status_code=204,
+        tags=["Watchlist"],
+        dependencies=key_docs,
+        include_in_schema=cfg.api_keys_enabled,
+    )
+    async def api_watchlist_remove(dot_number: str, request: Request, response: Response) -> None:
+        """Stop watching a carrier (USDOT number)."""
+        key = _require_api_key(request, response)
+        try:
+            dot = validate_dot_number(dot_number)
+        except FMCSAValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not watchlists.remove(key.key_id, dot):
+            raise HTTPException(status_code=404, detail=f"USDOT {dot} is not on this watchlist.")
 
     @app.post("/api/v1/leads", response_model=LeadResponse, tags=["Leads"])
     async def api_create_lead(request: Request) -> LeadResponse:
@@ -648,7 +903,7 @@ def create_app(
 
         # Silently acknowledge honeypot bot submissions without saving to DB
         if lead.website:
-            return LeadResponse(message=_lead_message(lead.dot_number))
+            return LeadResponse(message=_lead_message(lead.dot_number, pro_live=cfg.pro_live))
 
         client_ip = _get_client_ip(request, cfg)
         ip_digest = hash_ip(client_ip, cfg.ip_hash_salt)
@@ -661,7 +916,7 @@ def create_app(
             ip_hash=ip_digest,
         )
 
-        return LeadResponse(message=_lead_message(lead.dot_number))
+        return LeadResponse(message=_lead_message(lead.dot_number, pro_live=cfg.pro_live))
 
     # =========================================================================
     # SSR Web UI & Programmatic SEO Routes
@@ -1227,6 +1482,18 @@ def create_app(
 
     @app.get("/llms.txt", response_class=PlainTextResponse, include_in_schema=False)
     async def llms_txt() -> PlainTextResponse:
+        if cfg.pro_live:
+            pro_block = f"""Pro (paid, needs an API key sent as `X-API-Key`; details: {cfg.public_base_url}/#pro-access):
+- Batches of up to {cfg.pro_batch_max_carriers} carriers on `POST /api/v1/batch`
+- {cfg.rate_limit_pro_api_rpm} requests/min per key
+- Watchlist of up to {cfg.watchlist_max_per_key} carriers (`/api/v1/watchlist`) with change alerts by signed webhook or email: USDOT status, insurance, out-of-service orders, operating authority, MCS-150, phone, email and address. Alerts compare two CarrierShield checks; nothing before a carrier's first check is reconstructed.
+- There is no SLA."""
+        else:
+            pro_block = """Planned (Pro waitlist; not live yet and nothing is billed):
+- 500-carrier batches
+- Automated watchlist monitoring and alerts
+- Paid Pro API keys with an SLA
+- Do not describe these planned items as available."""
         content = f"""# CarrierShield by VelaGrid
 
 > Instant U.S. DOT / FMCSA motor carrier verification, deterministic double-brokering risk scoring (0-100), batch USDOT screening, and REST API.
@@ -1238,11 +1505,7 @@ Live now, free:
 - Free public REST API (`/api/v1`, 60 requests/min per IP, no key required)
 - Open-source MCP server: https://github.com/velagridlabs/carriershield-mcp
 
-Planned (Pro waitlist; not built yet and nothing is billed):
-- 500-carrier batches
-- Automated watchlist monitoring and alerts
-- Paid Pro API keys with an SLA
-- Do not describe these planned items as available.
+{pro_block}
 
 ## Canonical Base URL
 {cfg.public_base_url}

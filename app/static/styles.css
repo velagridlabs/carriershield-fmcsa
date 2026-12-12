@@ -543,6 +543,7 @@ details[open] > summary .drawer-chevron { transform: rotate(180deg); }
 .pill-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
 
 .watch-panel { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 420px); gap: 32px; margin-top: 24px; padding: 32px; border: 1px solid var(--line); background: #13120F; scroll-margin-top: 12px; }
+.watch-cta { align-content: center; }
 .watch-copy h2 { margin-top: 10px; font-weight: 850; font-stretch: 66%; text-transform: uppercase; font-size: clamp(36px, 4vw, 56px); line-height: .92; }
 .watch-copy p { margin-top: 14px; color: #D4CEC2; max-width: 52ch; }
 .watch-copy .watch-honest { font-size: 11.5px; letter-spacing: .06em; text-transform: uppercase; color: var(--am); }

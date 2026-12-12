@@ -106,7 +106,11 @@
 </section>
 
 <section class="fs-sec" id="pricing">
+  {% if pro_live %}
+  <div class="fs-sh"><h2>Free in beta.<br>Pro for volume.</h2><p>Lookups stay free. Pro adds an API key.</p></div>
+  {% else %}
   <div class="fs-sh"><h2>Free in beta.<br>Pro is planned.</h2><p>Everything below “live now” works today. Pro is a waitlist: nothing is billed.</p></div>
+  {% endif %}
   <div class="fs-plans">
     <div class="fs-plan">
       <h3 class="mono">Public Beta · live now</h3>
@@ -114,10 +118,19 @@
       <ul><li>Instant USDOT / MC lookup, no login</li><li>20-row batch, full screening, CSV</li><li>Free public REST API, 60 req/min</li><li>Open-source MCP server</li></ul>
       <div class="btns"><a class="btn btn-ghost" href="#field">Run a lookup</a></div>
     </div>
+    {% if pro_live %}
+    <div class="fs-plan fs-plan-pro" id="pro-access">
+      <h3 class="mono">Pro · live now</h3>
+      <div class="pr">$49<small>/MO</small></div>
+      <p class="fs-plan-lead">Your API key arrives by email after purchase.</p>
+      <ul><li>{{ pro_batch_max }}-carrier batches over the API</li><li>Watchlist alerts by webhook or email</li><li>{{ pro_api_rpm }} API requests per minute</li></ul>
+      <div class="btns"><a class="btn btn-solid" href="{{ pro_checkout_url }}" rel="noopener noreferrer" data-pro-buy>Get Pro</a><span class="mono">Opens the secure payment page</span></div>
+    </div>
+    {% else %}
     <div class="fs-plan fs-plan-pro" id="pro-access">
       <h3 class="mono">Pro · planned · waitlist</h3>
       <div class="pr">$49<small>/MO · PLANNED</small></div>
-      <p class="fs-plan-lead">Not built yet. Join the waitlist to hear when these ship:</p>
+      <p class="fs-plan-lead">Not live yet. Join the waitlist to hear when these ship:</p>
       <ul class="fs-plan-planned"><li>Planned: 500-carrier batches</li><li>Planned: automated watchlist alerts</li><li>Planned: Pro API keys with an SLA</li></ul>
       <form class="fs-lead" data-lead-form action="/api/v1/leads" method="post">
         <div data-lead-status class="alert hidden" role="status" aria-live="polite"></div>
@@ -141,8 +154,9 @@
         <div class="btns"><button type="submit" class="btn btn-solid">Join the Pro waitlist</button><span class="mono">No card · nothing billed</span></div>
       </form>
     </div>
+    {% endif %}
   </div>
-  <p class="fs-note mono">Planned Pro price, not yet charged · Carrier411 lists $149–$249/mo · verify current pricing with the vendor.</p>
+  <p class="fs-note mono">{% if not pro_live %}Planned Pro price, not yet charged · {% endif %}Carrier411 lists $149–$249/mo · verify current pricing with the vendor.</p>
   <details class="fineprint">
     <summary>Verification disclaimer</summary>
     <p>{{ disclaimer }}</p>

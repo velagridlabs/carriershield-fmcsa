@@ -8,14 +8,14 @@ Grounded in authoritative U.S. DOT / FMCSA federal compliance registries (census
 
 ## What is live vs planned
 
-| Live now (Public Beta, free) | Planned (Pro waitlist, not built, not billed) |
+| Live now (Public Beta, free) | Planned (Pro waitlist, not live, not billed) |
 |---|---|
 | Instant USDOT / MC lookup with rule-by-rule risk score | 500-carrier batches (planned) |
 | 20-row batch with full supplemental screening + CSV export | Automated watchlist monitoring and alerts (planned) |
 | Free public REST API (`/api/v1`, 60 req/min per IP) | Paid Pro API keys with an SLA (planned) |
 | Open-source MCP server ([`carriershield-mcp`](https://github.com/velagridlabs/carriershield-mcp)) | |
 
-Pro copy on the site, in `llms.txt` and here must keep the planned items labelled as Waitlist / Planned until they ship (`tests/test_positioning_honesty.py`).
+Pro copy on the site, in `llms.txt` and here must keep the planned items labelled as Waitlist / Planned until they ship (`tests/test_positioning_honesty.py`). The code for them is in this repository (see *Pro access and watchlist* below); the hosted site switches its own copy only when the operator puts Pro on sale with `PRO_CHECKOUT_URL`. No SLA is offered: it stays planned.
 
 ## Features
 
@@ -111,6 +111,43 @@ python -m app.linkage_index --from-cache --oos-csv p2mt-9ige.csv --stats
 ```
 
 Settings: `HISTORY_ENABLED` (default on), `LINKAGE_ENABLED` (default on), `LINKAGE_HUB_FANOUT` (2-100, default 6). A cached lookup that records nothing new costs one extra read-only SQLite connection (~0.4 ms).
+
+## Pro Access and Watchlist (T-004)
+
+> **Status:** built and tested, **not live on the hosted site**. Pro is a waitlist and nothing is billed until the operator sets both `API_KEY_PEPPER` and `PRO_CHECKOUT_URL`.
+
+**Keys** (`app/api_keys.py`). A key is `csk_<key_id>_<secret>`. The database keeps the public `key_id`, a random salt and `HMAC-SHA256(API_KEY_PEPPER, salt:secret)`; the raw key is printed once at issuance. Comparison is constant-time and an unknown `key_id` costs the same work. A wrong, revoked or unusable key gets `401`, never a silent fall back to the free tier. Without a pepper of at least 16 characters, keys are off.
+
+```bash
+python -m app.api_keys issue --label "Acme Logistics" --email ops@acme.example
+python -m app.api_keys list            # never prints secrets
+python -m app.api_keys revoke <key_id>
+python -m app.api_keys set-email <key_id> [email]   # no address = email alerts off
+python -m app.api_keys webhook-secret <key_id>
+```
+
+| | No key (per IP) | `X-API-Key` (per key) |
+|---|---:|---:|
+| `/carrier`, `/search` | 60/min | 600/min |
+| `/batch` requests | 15/min | 30/min, one batch over 20 at a time |
+| Carriers per batch (500 planned for the hosted site) | 20 | 500 |
+
+A large batch runs in chunks of 20, `PRO_BATCH_CHUNK_CONCURRENCY` (5) at a time, each chunk with the normal 20 s budget inside one `PRO_BATCH_DEADLINE_SECONDS` (90) budget, kept under the 100 s at which Cloudflare drops a response. Rows not reached in time come back `INCOMPLETE` / "Not checked", exactly like a free batch. All rows are indexed before any row is linked.
+
+**Endpoints** (key required; shown in `/docs` only where keys are enabled): `GET /api/v1/account`, `PUT /api/v1/account/webhook` `{"url": "https://…"}`, `GET` / `POST /api/v1/watchlist`, `DELETE /api/v1/watchlist/{dot_number}`.
+
+**Change detection** (`python -m app.watchlist_check`). Each run re-checks the watched carriers through the T-028 snapshot refresh and sends the new change events: USDOT status, insurance, out-of-service orders, operating authority, suspension orders, safety rating, MCS-150, phone, email, addresses and names (not fleet size). The first run only sets a carrier's baseline. A dataset that did not answer is never reported as a change. Run it from cron or a systemd timer; nothing schedules it by itself.
+
+- Webhook and email keep separate cursors. A failed delivery is logged in `watchlist_deliveries` and retried on the next run with the same `delivery_id`, so receivers can drop repeats.
+- Webhooks must be https on a public host. Every resolved address is checked, the connection goes to the checked address, and redirects are not followed.
+- `--no-refresh` only delivers what is already recorded; `--dry-run` sends and records nothing. Overlapping runs exit with code 3.
+
+Verify a webhook against the raw body:
+
+```python
+expected = "sha256=" + hmac.new(secret.encode(), f"{timestamp}.".encode() + raw_body, hashlib.sha256).hexdigest()
+ok = hmac.compare_digest(expected, headers["X-CarrierShield-Signature"]) and abs(time.time() - int(timestamp)) < 300
+```
 
 ## Local Development
 

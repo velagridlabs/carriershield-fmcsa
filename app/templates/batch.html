@@ -24,7 +24,7 @@
           <div class="field">
             <div class="field-row">
               <label for="batch-dots">USDOT or MC numbers</label>
-              <span class="limit-pills"><span class="limit-pill">Free · <span class="mono">20</span>/run</span><span class="limit-pill limit-pill-pro">Pro <span class="mono">500</span>/run · planned</span></span>
+              <span class="limit-pills"><span class="limit-pill">Free · <span class="mono">20</span>/run</span><span class="limit-pill limit-pill-pro">Pro <span class="mono">{{ pro_batch_max }}</span>/run · {{ "API key" if pro_live else "planned" }}</span></span>
             </div>
             <textarea
               id="batch-dots"

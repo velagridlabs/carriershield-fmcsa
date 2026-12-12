@@ -30,6 +30,10 @@ ENV_FILE_KEYS: frozenset[str] = frozenset(
         "PUBLIC_BASE_URL",
         "INDEXNOW_KEY",
         "LINKAGE_HUB_FANOUT",
+        # T-004: API keys and watchlist alerts (CLIs: app.api_keys, app.watchlist_check).
+        "API_KEY_PEPPER",
+        "RESEND_API_KEY",
+        "STUDIO_EMAIL",
     }
 )
 
@@ -100,6 +104,19 @@ def _env_https_url(name: str, default: str) -> str:
     return raw
 
 
+def _env_purchase_url(name: str) -> str:
+    """Opt-in Pro purchase link: plain https only, otherwise '' (the Pro CTA stays a waitlist)."""
+    raw = (os.getenv(name) or "").strip()
+    if (
+        not raw.startswith("https://")
+        or len(raw) > 500
+        or any(ch.isspace() or ch in "<>\"'`\\" for ch in raw)
+        or len(raw) <= len("https://")
+    ):
+        return ""
+    return raw
+
+
 def _env_bool(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -150,6 +167,32 @@ class Settings:
     # An identifier shared by more than this many USDOT records is a shared hub
     # (compliance / process agent, factoring company) and is never used as a link.
     linkage_hub_fanout: int = 6
+    # T-004: Pro API keys. Keys are stored as HMAC-SHA256(pepper, salt:secret); without a
+    # pepper the X-API-Key header is refused (401) and no key can be issued.
+    api_key_pepper: str = field(default="", repr=False)
+    rate_limit_pro_api_rpm: int = 600
+    rate_limit_pro_batch_rpm: int = 30
+    pro_batch_max_carriers: int = 500
+    # A Pro batch runs 20-carrier chunks, a few at a time, inside one overall budget.
+    # Keep it under 100 s: Cloudflare drops a proxied response that takes longer (HTTP 524).
+    pro_batch_deadline_seconds: float = 90.0
+    pro_batch_chunk_concurrency: int = 5
+    watchlist_max_per_key: int = 500
+    # Opt-in purchase link. Empty (or no pepper) = every Pro item stays labelled Waitlist / Planned.
+    pro_checkout_url: str = ""
+    # Watchlist alert delivery (app.watchlist_check).
+    resend_api_key: str = field(default="", repr=False)
+    studio_email: str = "hello@velagridlabs.com"
+    webhook_timeout_seconds: float = 10.0
+
+    @property
+    def api_keys_enabled(self) -> bool:
+        return len(self.api_key_pepper) >= 16
+
+    @property
+    def pro_live(self) -> bool:
+        """Pro may be offered only when keys work here AND the operator set a purchase link."""
+        return bool(self.pro_checkout_url) and self.api_keys_enabled
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -206,6 +249,23 @@ class Settings:
             history_enabled=_env_bool("HISTORY_ENABLED", True),
             linkage_enabled=_env_bool("LINKAGE_ENABLED", True),
             linkage_hub_fanout=max(2, min(100, _env_int("LINKAGE_HUB_FANOUT", 6))),
+            api_key_pepper=os.getenv("API_KEY_PEPPER", "").strip(),
+            rate_limit_pro_api_rpm=max(1, _env_int("RATE_LIMIT_PRO_API_RPM", 600)),
+            rate_limit_pro_batch_rpm=max(1, _env_int("RATE_LIMIT_PRO_BATCH_RPM", 30)),
+            pro_batch_max_carriers=max(20, min(500, _env_int("PRO_BATCH_MAX_CARRIERS", 500))),
+            pro_batch_deadline_seconds=max(
+                20.0, min(600.0, _env_float("PRO_BATCH_DEADLINE_SECONDS", 90.0))
+            ),
+            pro_batch_chunk_concurrency=max(
+                1, min(10, _env_int("PRO_BATCH_CHUNK_CONCURRENCY", 5))
+            ),
+            watchlist_max_per_key=max(1, min(5000, _env_int("WATCHLIST_MAX_PER_KEY", 500))),
+            pro_checkout_url=_env_purchase_url("PRO_CHECKOUT_URL"),
+            resend_api_key=os.getenv("RESEND_API_KEY", "").strip(),
+            studio_email=os.getenv("STUDIO_EMAIL", "").strip() or "hello@velagridlabs.com",
+            webhook_timeout_seconds=max(
+                1.0, min(30.0, _env_float("WEBHOOK_TIMEOUT_SECONDS", 10.0))
+            ),
         )
 
 

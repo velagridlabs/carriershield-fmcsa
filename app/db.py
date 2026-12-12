@@ -137,6 +137,61 @@ CREATE TABLE IF NOT EXISTS linkage_keys (
 CREATE INDEX IF NOT EXISTS idx_linkage_keys_dot ON linkage_keys (dot_number);
 """
 
+# T-004: Pro API keys and the watchlist. Same in-place migration rule as above.
+_PRO_SCHEMA = """
+-- Only a salted, peppered HMAC of each key's secret is stored. key_id is the public,
+-- non-secret lookup handle embedded in the key itself (csk_<key_id>_<secret>).
+CREATE TABLE IF NOT EXISTS api_keys (
+    key_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL DEFAULT '',
+    tier TEXT NOT NULL DEFAULT 'pro',
+    salt TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    alert_email TEXT NOT NULL DEFAULT '',
+    webhook_url TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    revoked_at REAL,
+    last_used_at REAL
+);
+
+-- start_event_id: the highest carrier_change_events.id at the time the carrier was
+-- added, so a watch never alerts on changes observed before it started.
+CREATE TABLE IF NOT EXISTS watchlist_entries (
+    key_id TEXT NOT NULL,
+    dot_number TEXT NOT NULL,
+    added_at REAL NOT NULL,
+    start_event_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (key_id, dot_number)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_watchlist_entries_dot ON watchlist_entries (dot_number);
+
+-- Last change event delivered per key and channel (webhook / email). A failed
+-- delivery leaves it in place, so the next run retries the same events.
+CREATE TABLE IF NOT EXISTS watchlist_channel_cursor (
+    key_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    cursor_event_id INTEGER NOT NULL DEFAULT 0,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (key_id, channel)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS watchlist_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    delivery_id TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    status TEXT NOT NULL,
+    http_status INTEGER,
+    event_count INTEGER NOT NULL DEFAULT 0,
+    first_event_id INTEGER,
+    last_event_id INTEGER,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_deliveries_key
+    ON watchlist_deliveries (key_id, created_at);
+"""
+
 
 def _clean_text(raw: Any) -> str:
     return str(raw).strip() if raw is not None else ""
@@ -280,6 +335,7 @@ class Database:
             for statement in _CARRIER_CACHE_INDEXES:
                 conn.execute(statement)
             conn.executescript(_MOAT_SCHEMA)
+            conn.executescript(_PRO_SCHEMA)
 
     @contextmanager
     def session(self) -> Iterator[sqlite3.Connection]:

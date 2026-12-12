@@ -8,6 +8,7 @@
 - **Type (self-hosted, SIL OFL, no external requests):** `Archivo` variable (wdth + wght) for condensed display, `Inter Tight` for UI text, `JetBrains Mono` for USDOT numbers, rule codes and API code.
 - **Fallbacks:** the score, rule list and preset links are server-rendered and work without JS. The canvas shows a static CSS filings texture until it goes live. `prefers-reduced-motion` snaps the field to its final state and stops the animation loop.
 - **Header (T-055):** 94px at 1440 (33px Public Beta strip + 60px nav + 1px rule). At ≤640px it is ≤60px: an 18px one-line strip reading "Public Beta — Verify independently before dispatching." (the rest of the notice stays in the DOM, visually clipped, so the exact text and screen readers keep it), a 40px nav row, and the 1px rule. The 30px `Pro waitlist` button keeps a 40px touch target through `::after`. Verified 59px at 390 / 360 / 320.
+- **Pro copy has two states (T-004):** waitlist (default) and on sale. `pro_live` is true only when `PRO_CHECKOUT_URL` and `API_KEY_PEPPER` are both set; it swaps the nav button, the pricing panel, the batch limit pill, the carrier watch panel and `llms.txt` together. Limits shown in live copy come from the settings that enforce them.
 - **Constraints kept:** strict CSP (no inline script or `style=""`), SHA-256 `?v=` cache-busting, the Public Beta `role="status"` banner on every page, the canonical VelaGrid «01 Парус» footer mark.
 
 ---

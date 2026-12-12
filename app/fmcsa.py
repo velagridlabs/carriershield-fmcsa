@@ -101,6 +101,9 @@ class Deadline:
         return Deadline.after(self.remaining() * fraction)
 
 
+# Carriers per upstream IN-list query; also the free batch limit.
+BATCH_CHUNK_SIZE = 20
+
 # ASCII digits only: \d would also accept Unicode digits that Socrata rejects.
 DOT_RE = re.compile(r"^[0-9]{1,9}$")
 SEARCH_WHITELIST_RE = re.compile(r"^[A-Za-z0-9 &.,\-/']+$")
@@ -1271,6 +1274,19 @@ def stored_risk_level(resp: CarrierResponse) -> str:
     return resp.risk.score_level or resp.risk.level
 
 
+# raw census row, cached, stale, fetched_at, previous enrichment
+_BatchEntry = tuple[dict[str, Any], bool, bool, float | None, SupplementalData | None]
+
+
+@dataclass(frozen=True)
+class _BatchRows:
+    """What one 20-carrier chunk fetched, before any row is indexed or scored."""
+
+    entries: dict[str, _BatchEntry]
+    enriched: dict[str, tuple[SupplementalData, bool]]
+    unchecked: set[str]
+
+
 class FMCSAClient:
     """Async FMCSA Socrata Open Data API client with SQLite cache and retry resilience."""
 
@@ -1306,6 +1322,9 @@ class FMCSAClient:
                 self.settings.fmcsa_timeout_seconds,
                 connect=min(5.0, self.settings.fmcsa_timeout_seconds),
             ),
+            # httpx keeps only 20 idle connections by default; a Pro batch runs about 75
+            # requests at once and would spend its budget on new TLS handshakes.
+            limits=httpx.Limits(max_connections=100, max_keepalive_connections=100),
             follow_redirects=False,
         )
 
@@ -1313,9 +1332,11 @@ class FMCSAClient:
         if not self._external_client:
             await self._client.aclose()
 
-    def _batch_deadline(self) -> Deadline:
+    def _batch_deadline(self, seconds: float | None = None) -> Deadline:
         """Upstream budget for one batch request, less a sliver to score and store the rows."""
-        seconds = max(0.1, self.settings.batch_supplemental_deadline_seconds)
+        if seconds is None:
+            seconds = self.settings.batch_supplemental_deadline_seconds
+        seconds = max(0.1, seconds)
         return Deadline.after(seconds - min(0.5, seconds * 0.05))
 
     async def _request_socrata(
@@ -1986,30 +2007,37 @@ class FMCSAClient:
         return out, cached
 
     async def screen_batch(
-        self, identifiers: list[Identifier]
+        self,
+        identifiers: list[Identifier],
+        *,
+        max_carriers: int = BATCH_CHUNK_SIZE,
+        deadline_seconds: float | None = None,
     ) -> tuple[list[CarrierResponse], list[str], dict[str, str], list[str]]:
         """Batch-screen USDOT and docket identifiers (dockets resolved in one query first).
 
-        The whole call shares one wall-clock budget (``batch_supplemental_deadline_seconds``).
+        The whole call shares one wall-clock budget (``batch_supplemental_deadline_seconds``
+        unless a Pro batch passes its own ``deadline_seconds``).
         Returns (results, not found labels in input order, docket label -> USDOT, docket labels
         whose lookup did not answer).
         """
-        if not identifiers or len(identifiers) > 20:
-            raise FMCSAValidationError("Batch screening requires between 1 and 20 carriers.")
+        if not identifiers or len(identifiers) > max_carriers:
+            raise FMCSAValidationError(
+                f"Batch screening requires between 1 and {max_carriers} carriers."
+            )
         dockets = [i for i in identifiers if i.kind == "docket"]
         resolved: dict[str, str] = {}
         not_checked: list[str] = []
-        deadline = self._batch_deadline()
-        if dockets:
+        deadline = self._batch_deadline(deadline_seconds)
+        # Leave most of the budget for the screening itself.
+        docket_deadline = deadline.share(DOCKET_BUDGET_SHARE)
+        for start in range(0, len(dockets), BATCH_CHUNK_SIZE):
+            part = dockets[start : start + BATCH_CHUNK_SIZE]
             try:
-                # Leave most of the budget for the screening itself.
-                matches, _ = await self.resolve_dockets(
-                    dockets, deadline=deadline.share(DOCKET_BUDGET_SHARE)
-                )
+                matches, _ = await self.resolve_dockets(part, deadline=docket_deadline)
             except FMCSAUpstreamError as exc:
                 logger.warning("Docket lookup did not answer for a batch: %s", exc)
                 matches = {}
-                for ident in dockets:
+                for ident in part:
                     known = self.db.get_cached_search(
                         f"#DOCKET|{ident.label}", ttl_seconds=self._search_ttl_seconds
                     )
@@ -2017,7 +2045,7 @@ class FMCSAClient:
                         matches[ident.label] = known
                     elif ident.label not in not_checked:
                         not_checked.append(ident.label)
-            for ident in dockets:
+            for ident in part:
                 ranked = matches.get(ident.label) or []
                 if ranked:
                     resolved[ident.label] = _normalize_dot_text(ranked[0].get("dot_number"))
@@ -2027,7 +2055,9 @@ class FMCSAClient:
             if dot and dot not in dots:
                 dots.append(dot)
         results, missing = (
-            await self.get_carriers_batch(dots, deadline=deadline) if dots else ([], [])
+            await self.get_carriers_batch(dots, deadline=deadline, max_carriers=max_carriers)
+            if dots
+            else ([], [])
         )
         missing_set = set(missing)
         not_found: list[str] = []
@@ -2044,8 +2074,13 @@ class FMCSAClient:
         raw_dots: list[str],
         *,
         deadline: Deadline | None = None,
+        max_carriers: int = BATCH_CHUNK_SIZE,
     ) -> tuple[list[CarrierResponse], list[str]]:
-        """Screen up to 20 carriers in order with the full supplemental suite.
+        """Screen carriers in order with the full supplemental suite.
+
+        Upstream work runs in chunks of 20, at most ``pro_batch_chunk_concurrency`` at a
+        time (a free batch is always one chunk). Every chunk is indexed before any row is
+        linked, so shared-contact links never depend on a row's position or chunk.
 
         Census misses are batched into one Socrata query, which runs alongside the
         supplemental suite (insurance, revocations, crashes, OOS orders, operating authority
@@ -2055,8 +2090,10 @@ class FMCSAClient:
         that includes a USDOT whose census record did not answer, which is not "not found".
         """
         deadline = deadline or self._batch_deadline()
-        if not raw_dots or len(raw_dots) > 20:
-            raise FMCSAValidationError("Batch screening requires between 1 and 20 USDOT numbers.")
+        if not raw_dots or len(raw_dots) > max_carriers:
+            raise FMCSAValidationError(
+                f"Batch screening requires between 1 and {max_carriers} USDOT numbers."
+            )
 
         ordered_dots: list[str] = []
         seen: set[str] = set()
@@ -2066,16 +2103,46 @@ class FMCSAClient:
                 seen.add(dot)
                 ordered_dots.append(dot)
 
+        chunks = [
+            ordered_dots[i : i + BATCH_CHUNK_SIZE]
+            for i in range(0, len(ordered_dots), BATCH_CHUNK_SIZE)
+        ]
+        slots = asyncio.Semaphore(max(1, self.settings.pro_batch_chunk_concurrency))
+
+        async def run_chunk(chunk: list[str]) -> _BatchRows:
+            async with slots:
+                # One slow chunk must not eat the budget of those still waiting.
+                own = self._batch_deadline()
+                return await self._fetch_batch_rows(
+                    chunk, own if own.expires_at < deadline.expires_at else deadline
+                )
+
+        tasks = [asyncio.create_task(run_chunk(chunk)) for chunk in chunks]
+        try:
+            parts = await asyncio.gather(*tasks)
+        except BaseException:
+            for task in tasks:
+                await self._discard(task)
+            raise
+        entries: dict[str, _BatchEntry] = {}
+        enriched: dict[str, tuple[SupplementalData, bool]] = {}
+        unchecked: set[str] = set()
+        for part in parts:
+            entries.update(part.entries)
+            enriched.update(part.enriched)
+            unchecked |= part.unchecked
+        return await self._score_batch_rows(ordered_dots, entries, enriched, unchecked)
+
+    async def _fetch_batch_rows(self, ordered_dots: list[str], deadline: Deadline) -> _BatchRows:
+        """Census records and enrichment for one chunk of distinct, validated USDOTs."""
+        seen = set(ordered_dots)
         cached_map = self.db.get_cached_carriers_bulk(
             ordered_dots,
             ttl_seconds=self._ttl_seconds,
         )
         missing = [d for d in ordered_dots if d not in cached_map]
 
-        # dot -> (raw census row, cached, stale, fetched_at, previous enrichment)
-        entries: dict[
-            str, tuple[dict[str, Any], bool, bool, float | None, SupplementalData | None]
-        ] = {}
+        entries: dict[str, _BatchEntry] = {}
         unchecked: set[str] = set()
         for dot, entry in cached_map.items():
             entries[dot] = (
@@ -2126,7 +2193,16 @@ class FMCSAClient:
             dot = _normalize_dot_text(row.get("dot_number"))
             if dot in seen and dot not in entries:
                 entries[dot] = (row, False, False, None, previous.get(dot))
+        return _BatchRows(entries, enriched, unchecked)
 
+    async def _score_batch_rows(
+        self,
+        ordered_dots: list[str],
+        entries: dict[str, _BatchEntry],
+        enriched: dict[str, tuple[SupplementalData, bool]],
+        unchecked: set[str],
+    ) -> tuple[list[CarrierResponse], list[str]]:
+        """Index, score and cache the fetched rows, in input order."""
         if self.linkage is not None:
             # Index every row before linking any, so a row's links never depend on
             # its position in the batch.
@@ -2143,7 +2219,9 @@ class FMCSAClient:
 
         results: list[CarrierResponse] = []
         not_found: list[str] = []
-        for dot in ordered_dots:
+        for position, dot in enumerate(ordered_dots):
+            if position and position % BATCH_CHUNK_SIZE == 0:
+                await asyncio.sleep(0)  # let other requests run during a 500-row batch
             if dot in unchecked:
                 results.append(build_unchecked_census_response(dot, enriched[dot][0]))
                 continue
