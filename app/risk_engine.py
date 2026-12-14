@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
+from app.census_fallback import FALLBACK_SOURCE_KEY
 from app.models import (
     AuthorityHistorySummary,
     AuthoritySummary,
@@ -999,8 +1000,11 @@ def evaluate_carrier_risk(
     status_code = str(record.get("status_code") or "").strip().upper()
     is_active = status_code == "A"
     is_unsatisfactory = str(record.get("safety_rating") or "").strip().upper() == "U"
-    # Stability credits must never offset an inactive or Unsatisfactory-rated registration.
-    credit_eligible = is_active and not is_unsatisfactory
+    # Stability credits must never offset an inactive or Unsatisfactory-rated registration,
+    # nor apply to a SMS census fallback row, which has no safety rating to rule that out.
+    credit_eligible = (
+        is_active and not is_unsatisfactory and not record.get(FALLBACK_SOURCE_KEY)
+    )
 
     # Rule 1: Inactive / Non-Active FMCSA status (+45, critical)
     if not is_active:

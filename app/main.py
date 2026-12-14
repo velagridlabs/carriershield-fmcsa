@@ -7,6 +7,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import math
 import posixpath
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
@@ -582,12 +583,22 @@ def create_app(
         rpm = cfg.rate_limit_pro_api_rpm if key else cfg.rate_limit_api_rpm
         _enforce_rate_limit(request, bucket, rpm, key=key)
 
+    def _upstream_unavailable(exc: FMCSAUpstreamError) -> HTTPException:
+        """503 whose detail says what could not be checked, with Retry-After when known."""
+        headers = (
+            {"Retry-After": str(max(1, math.ceil(exc.retry_after)))}
+            if exc.retry_after
+            else None
+        )
+        return HTTPException(status_code=503, detail=str(exc), headers=headers)
+
     def _render_error(
         request: Request,
         *,
         status_code: int,
         title: str,
         message: str,
+        headers: dict[str, str] | None = None,
     ) -> HTMLResponse:
         return templates.TemplateResponse(
             request=request,
@@ -599,6 +610,7 @@ def create_app(
                 "canonical_url": None,
             },
             status_code=status_code,
+            headers=headers,
         )
 
     # =========================================================================
@@ -651,7 +663,7 @@ def create_app(
         except FMCSANotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FMCSAUpstreamError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _upstream_unavailable(exc) from exc
 
     @app.get(
         "/api/v1/search", response_model=SearchResponse, tags=["Carriers"], dependencies=key_docs
@@ -685,7 +697,7 @@ def create_app(
         except FMCSAValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FMCSAUpstreamError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _upstream_unavailable(exc) from exc
 
     @app.post(
         "/api/v1/batch", response_model=BatchResponse, tags=["Carriers"], dependencies=key_docs
@@ -727,7 +739,7 @@ def create_app(
         except FMCSAValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FMCSAUpstreamError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _upstream_unavailable(exc) from exc
         finally:
             if large:
                 large_batches.discard(key.key_id)
@@ -854,7 +866,7 @@ def create_app(
         except (FMCSAValidationError, WatchlistFullError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FMCSAUpstreamError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise _upstream_unavailable(exc) from exc
         new = set(added)
         return WatchlistAddResponse(
             added=added,
@@ -1072,6 +1084,7 @@ def create_app(
                 status_code=503,
                 title="FMCSA Public Data Temporarily Unavailable",
                 message=str(exc),
+                headers=_upstream_unavailable(exc).headers,
             )
 
         database.record_carrier_view(result.carrier.dot_number)
@@ -1087,6 +1100,7 @@ def create_app(
                 "risk": result.risk,
                 "cached": result.cached,
                 "stale": result.stale,
+                "census_fallback": result.datasets.census != "ok",
                 "fetched_at": result.fetched_at,
                 "insurance": result.insurance,
                 "revocations": result.revocations,

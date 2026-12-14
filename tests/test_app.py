@@ -768,6 +768,17 @@ def test_live_fmcsa_socrata_integration() -> None:
         assert "SCHNEIDER" in payload["carrier"]["legal_name"].upper()
         assert payload["carrier"]["status_code"] == "A"
         assert payload["carrier"]["power_units"] > 1000
+        if payload["datasets"]["census"] != "ok":
+            # az4n-8mr2 rate-limited (T-067): served from the SMS census fallback, which is
+            # a partial record, so no LOW verdict and nothing is cached.
+            assert "kjg3-diqy" in payload["source"]
+            assert payload["risk"]["level"] == "INCOMPLETE"
+            assert "census" in payload["missing_checks"]
+            page_resp = client.get("/carrier/264184")
+            assert page_resp.status_code == 200
+            assert "SCHNEIDER NATIONAL CARRIERS" in page_resp.text.upper()
+            assert "kjg3-diqy" in page_resp.text
+            return
         assert payload["risk"]["level"] == "LOW"
         assert payload["risk"]["score"] == 0
 

@@ -534,7 +534,9 @@ class TestBatchDeadline:
         def handler(request: httpx.Request) -> httpx.Response:
             if any(ds in request.url.path for ds in SUPPLEMENTAL_DATASET_IDS):
                 return supplemental_response(request, {})
-            calls.append(time.monotonic())
+            if "az4n-8mr2" in request.url.path:
+                calls.append(time.monotonic())
+            # The census and its SMS census fallback (kjg3-diqy) are both down.
             return httpx.Response(503, json={"message": "busy"})
 
         fmcsa = _client(handler, batch_supplemental_deadline_seconds=1.0, fmcsa_max_retries=6)

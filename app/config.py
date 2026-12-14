@@ -14,6 +14,8 @@ DEFAULT_CRASHES_URL = f"{SOCRATA_RESOURCE_ROOT}/aayw-vxb3.json"
 DEFAULT_OOS_URL = f"{SOCRATA_RESOURCE_ROOT}/p2mt-9ige.json"
 DEFAULT_AUTHORITY_URL = f"{SOCRATA_RESOURCE_ROOT}/inys-ebih.json"
 DEFAULT_AUTHORITY_HISTORY_URL = f"{SOCRATA_RESOURCE_ROOT}/yu5v-wbh6.json"
+# T-067: FMCSA SMS census (active carriers, monthly), used when az4n-8mr2 does not answer.
+DEFAULT_CENSUS_FALLBACK_URL = f"{SOCRATA_RESOURCE_ROOT}/kjg3-diqy.json"
 
 
 # IndexNow spec: 8-128 characters from a-z, A-Z, 0-9 and "-".
@@ -139,6 +141,12 @@ class Settings:
     rate_limit_leads_rpm: int = 5
     fmcsa_timeout_seconds: float = 15.0
     fmcsa_max_retries: int = 3
+    # T-067: after HTTP 429 the census is skipped for Retry-After seconds, or (without
+    # one) for this base pause doubling per consecutive 429 up to the max; lookups use
+    # the SMS census fallback meanwhile ('' URL disables the fallback).
+    census_fallback_url: str = DEFAULT_CENSUS_FALLBACK_URL
+    census_429_pause_seconds: float = 30.0
+    census_429_max_pause_seconds: float = 900.0
     trust_proxy_headers: bool = True
     log_level: str = "INFO"
     # Supplemental FMCSA datasets fetched in parallel on single-carrier lookups.
@@ -217,6 +225,17 @@ class Settings:
             rate_limit_leads_rpm=_env_int("RATE_LIMIT_LEADS_RPM", 5),
             fmcsa_timeout_seconds=_env_float("FMCSA_TIMEOUT_SECONDS", 15.0),
             fmcsa_max_retries=_env_int("FMCSA_MAX_RETRIES", 3),
+            census_fallback_url=(
+                ""
+                if not _env_bool("CENSUS_FALLBACK_ENABLED", True)
+                else _env_https_url("CENSUS_FALLBACK_URL", DEFAULT_CENSUS_FALLBACK_URL)
+            ),
+            census_429_pause_seconds=max(
+                1.0, min(3600.0, _env_float("CENSUS_429_PAUSE_SECONDS", 30.0))
+            ),
+            census_429_max_pause_seconds=max(
+                1.0, min(3600.0, _env_float("CENSUS_429_MAX_PAUSE_SECONDS", 900.0))
+            ),
             trust_proxy_headers=_env_bool("TRUST_PROXY_HEADERS", True),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper() or "INFO",
             socrata_insurance_url=_env_https_url("SOCRATA_INSURANCE_URL", DEFAULT_INSURANCE_URL),

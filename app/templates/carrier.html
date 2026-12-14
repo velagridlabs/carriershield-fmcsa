@@ -22,8 +22,8 @@
 
     <article class="dossier-card" data-field data-field-mode="record" data-void-codes="{{ void_codes }}" data-tiers="{{ tiers }}"{% if not risk.complete %} data-field-incomplete{% endif %}>
       <div class="dossier-bar">
-        <span class="dossier-bar-label"><span class="pulse-dot{% if stale %} pulse-dot-warn{% endif %}" aria-hidden="true"></span>FMCSA census record</span>
-        <span class="dossier-bar-sync">{% if fetched_at %}Synced <span class="mono">{{ fetched_at[:19] }}Z</span> · {{ "Cached" if cached else "Live FMCSA" }}{% if stale %} · Stale fallback{% endif %}{% else %}Source: dataset <span class="mono">az4n-8mr2</span>{% endif %}</span>
+        <span class="dossier-bar-label"><span class="pulse-dot{% if stale or census_fallback %} pulse-dot-warn{% endif %}" aria-hidden="true"></span>FMCSA census record</span>
+        <span class="dossier-bar-sync">{% if fetched_at %}Synced <span class="mono">{{ fetched_at[:19] }}Z</span> · {{ "Cached" if cached else "Live FMCSA" }}{% if stale %} · Stale fallback{% endif %}{% if census_fallback %} · Backup: FMCSA SMS census <span class="mono">kjg3-diqy</span>{% endif %}{% else %}Source: dataset <span class="mono">az4n-8mr2</span>{% endif %}</span>
       </div>
 
       {% if op.code == "OUT_OF_SERVICE" %}
