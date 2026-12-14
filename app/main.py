@@ -1534,7 +1534,7 @@ Live now, free:
 - `NEW_AUTHORITY_90D` (+25, 90 days or less) / `YOUNG_AUTHORITY_180D` (+12, 91-179 days): scored once, on the younger of the census USDOT registration (`add_date`) and the latest first-time operating-authority grant in `yu5v-wbh6` (Active/Inactive rows, grouped by docket and authority type, only groups with a `Granted` row, each dated from its earliest row). The factor detail says which date triggered it. With no grant on file, or the grant history unavailable, `add_date` decides alone. Responses carry `carrier.authority_grant_date`, `authority_grant_age_days` and `authority_history_status` (`ok` / `no_grant_on_file` / `unavailable` / `not_queried`).
 - `ESTABLISHED_AUTHORITY` (-8, active USDOT registered >3 years by `add_date`, and no new or young grant)
 - `ZERO_POWER_UNITS` (+25 on an active motor carrier; not on broker / freight-forwarder / shipper-only registrations (census `carship` codes B, F, S, I, T only) unless `inys-ebih` shows active motor carrier authority) / `DRIVER_UNIT_ANOMALY` (+15 when `total_drivers > power_units * 4`) / `LARGE_STABLE_FLEET` (-6 for active >=10 power units)
-- `OVERDUE_MCS150` (+18 when >24 months old) / `MISSING_MCS150` (+12)
+- `OVERDUE_MCS150` (+18 once the 49 CFR 390.19 due month for the USDOT number has passed with no update since the previous due date) / `MISSING_MCS150` (+12)
 - `FREE_WEBMAIL_DOMAIN` (+8 for personal webmail domains such as gmail.com, yahoo.com, hotmail.com, outlook.com, aol.com)
 - `ADDRESS_OR_PHONE_GAP` (+10 for PO Box, undeliverable/missing physical address, or missing phone)
 - Supplemental rules (each applies only when its dataset was fetched successfully; an unavailable dataset never adds points):

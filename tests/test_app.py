@@ -278,11 +278,14 @@ class TestRiskEngine:
             assert any(f.code == "ADDRESS_OR_PHONE_GAP" and f.points == 10 for f in res.factors)
 
     def test_rule7_critical_stack_and_clamping_to_100(self) -> None:
-        # Inactive (+45) + New (<90d +25) + Overdue MCS-150 (+18) + Free email (+8) + PO Box (+10) = 106 -> clamped 100
+        # Inactive (+45) + New (<90d +25) + Driver anomaly (+15) + Free email (+8) + PO Box (+10)
+        # = 103 -> clamped 100. (A USDOT registered after its last MCS-150 due date is never
+        # overdue under 49 CFR 390.19, so the 2020 filing date adds nothing here.)
         worst = _make_clean_active_record(
             status_code="I",
             add_date="20261201",
             mcs150_date="20200101",
+            total_drivers="50",
             email_address="scam@gmail.com",
             phy_street="PO BOX 1",
             phone="",

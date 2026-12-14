@@ -46,7 +46,7 @@ Pro copy on the site, in `llms.txt` and here must keep the planned items labelle
 | `ZERO_POWER_UNITS` | Active motor carrier & `power_units == 0` (exempt: census `carship` only broker / freight forwarder / shipper codes B, F, S, I, T, unless `inys-ebih` shows active motor carrier authority) | +25 | High |
 | `DRIVER_UNIT_ANOMALY` | `power_units > 0` & `total_drivers > power_units * 4` | +15 | High |
 | `LARGE_STABLE_FLEET` | Active & `power_units >= 10` (no anomaly) | -6 | Positive |
-| `OVERDUE_MCS150` | `mcs150_date` > 24 months ago | +18 | High |
+| `OVERDUE_MCS150` | 49 CFR 390.19(b) due month (last USDOT digit; odd/even year from the next-to-last digit) has passed with no `mcs150_date` since the previous due date | +18 | High |
 | `MISSING_MCS150` | `mcs150_date` missing | +12 | Moderate |
 | `FREE_WEBMAIL_DOMAIN` | Commercial contact uses personal webmail (`gmail.com`, `yahoo.com`, `hotmail.com`, `outlook.com`, `aol.com`, etc.) | +8 | Moderate |
 | `ADDRESS_OR_PHONE_GAP` | PO Box, missing/undeliverable physical address, or no phone | +10 | Moderate |

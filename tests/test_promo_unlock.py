@@ -376,7 +376,9 @@ class TestProfileGrantFields:
         def handler(request: httpx.Request) -> httpx.Response:
             if AUTHORITY_HISTORY_ID in request.url.path:
                 seen.append(request)
-                return httpx.Response(200, json=[hist_row(day=_days_ago(4))])
+                # get_carrier scores against the real date, not AS_OF.
+                granted = (date.today() - timedelta(days=4)).strftime("%Y%m%d")
+                return httpx.Response(200, json=[hist_row(day=granted)])
             if any(ds in request.url.path for ds in SUPPLEMENTAL_DATASET_IDS):
                 return httpx.Response(200, json=[])
             return httpx.Response(200, json=[record])

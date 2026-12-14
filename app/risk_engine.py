@@ -6,8 +6,10 @@ Evaluates public U.S. DOT / FMCSA registration attributes to produce an explaina
 
 from __future__ import annotations
 
+import calendar
 import re
-from datetime import date
+from dataclasses import dataclass
+from datetime import date, timedelta
 from typing import Any
 
 from app.models import (
@@ -77,6 +79,78 @@ def parse_fmcsa_date(raw: Any) -> date | None:
         except ValueError:
             return None
     return None
+
+
+MONTH_NAMES = (
+    "", "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December",
+)
+
+
+def _month_end(year: int, month: int) -> date:
+    return date(year, month, calendar.monthrange(year, month)[1])
+
+
+@dataclass(frozen=True)
+class MCS150Schedule:
+    """The 49 CFR 390.19(b) biennial MCS-150 update schedule of one USDOT number."""
+
+    filing_month: int  # 1-10: last USDOT digit, 0 = October
+    odd_years: bool  # next-to-last digit odd = odd-numbered years
+    last_deadline: date  # latest due date that has fully passed (strictly before today)
+    next_deadline: date  # the coming due date (today or later)
+    cycle_start: date  # earliest filing date that satisfies ``last_deadline``
+
+    @property
+    def month_name(self) -> str:
+        return MONTH_NAMES[self.filing_month]
+
+
+def mcs150_schedule(dot_number: Any, today: date) -> MCS150Schedule | None:
+    """Biennial update schedule under 49 CFR 390.19(b)(2)-(3); None without a USDOT number.
+
+    The update is due by the last day of a month set by the last USDOT digit (1 = January
+    ... 9 = September, 0 = October), every other year: odd-numbered years when the
+    next-to-last digit is odd, even-numbered years when it is even (a one-digit USDOT
+    number has no next-to-last digit and counts as even). Any filing made after the
+    previous due date (the 24 months ending at a due date) satisfies that due date.
+    """
+    digits = re.sub(r"[^0-9]", "", str(dot_number or "")).lstrip("0")
+    if not digits:
+        return None
+    last = int(digits[-1])
+    month = 10 if last == 0 else last
+    odd_years = len(digits) >= 2 and int(digits[-2]) % 2 == 1
+    year = today.year if (today.year % 2 == 1) == odd_years else today.year - 1
+    due = _month_end(year, month)
+    if due >= today:
+        # Still inside (or before) this cycle's due month: not due yet.
+        next_deadline, year = due, year - 2
+        last_deadline = _month_end(year, month)
+    else:
+        last_deadline, next_deadline = due, _month_end(year + 2, month)
+    cycle_start = _month_end(year - 2, month) + timedelta(days=1)
+    return MCS150Schedule(month, odd_years, last_deadline, next_deadline, cycle_start)
+
+
+def mcs150_overdue(
+    dot_number: Any,
+    last_filing: date | None,
+    today: date,
+    *,
+    added: date | None = None,
+) -> MCS150Schedule | None:
+    """The schedule when the latest passed due date went without a filing, else None.
+
+    Conservative: an unknown USDOT number or filing date, a filing dated after today,
+    or a carrier registered after that due date is never reported overdue.
+    """
+    sched = mcs150_schedule(dot_number, today)
+    if sched is None or last_filing is None or last_filing > today:
+        return None
+    if added is not None and added > sched.last_deadline:
+        return None
+    return sched if last_filing < sched.cycle_start else None
 
 
 def _safe_int(raw: Any, default: int = 0) -> int:
@@ -1018,7 +1092,9 @@ def evaluate_carrier_risk(
         )
         raw_points -= 6
 
-    # Rule 4: MCS-150 biennial update compliance (>24 months overdue: +18; missing: +12)
+    # Rule 4: MCS-150 biennial update compliance under 49 CFR 390.19(b): overdue once the
+    # USDOT number's due month has passed with no filing since the previous due date (+18);
+    # no filing date on record (+12).
     mcs150_dt = parse_fmcsa_date(record.get("mcs150_date"))
     if mcs150_dt is None:
         factors.append(
@@ -1035,18 +1111,25 @@ def evaluate_carrier_risk(
         )
         raw_points += 12
     else:
-        mcs_age_days = (today - mcs150_dt).days
-        if mcs_age_days > 730:
-            months_old = mcs_age_days // 30
+        overdue = mcs150_overdue(
+            record.get("dot_number"),
+            mcs150_dt,
+            today,
+            added=parse_fmcsa_date(record.get("add_date")),
+        )
+        if overdue is not None:
+            parity = "odd" if overdue.odd_years else "even"
             factors.append(
                 RiskFactor(
                     code="OVERDUE_MCS150",
                     severity="high",
                     points=18,
-                    label="Overdue MCS-150 Filing (> 24 Months)",
+                    label="Overdue MCS-150 Biennial Update",
                     detail=(
-                        f"Last MCS-150 update was {mcs150_dt.isoformat()} (~{months_old} months ago), "
-                        "exceeding the mandatory 24-month FMCSA biennial update cycle."
+                        f"Last MCS-150 update was {mcs150_dt.isoformat()}. Under 49 CFR 390.19(b) "
+                        f"this USDOT number updates by the end of {overdue.month_name} in "
+                        f"{parity}-numbered years; no update is on record for the "
+                        f"{overdue.last_deadline.isoformat()} due date."
                     ),
                 )
             )

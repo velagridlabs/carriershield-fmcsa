@@ -42,7 +42,7 @@ RULES: tuple[tuple[str, str, str, int], ...] = (
     ("Census", "UNSATISFACTORY_SAFETY_RATING", "FMCSA safety rating Unsatisfactory", 45),
     ("Census", "NEW_AUTHORITY_90D", "USDOT added or authority first granted ≤ 90 days ago (younger date counts)", 25),
     ("Census", "ZERO_POWER_UNITS", "Active motor carrier with 0 power units (broker-only registrations exempt)", 25),
-    ("Census", "OVERDUE_MCS150", "Last MCS-150 update over 24 months ago", 18),
+    ("Census", "OVERDUE_MCS150", "MCS-150 due month passed without an update (49 CFR 390.19)", 18),
     ("Census", "DRIVER_UNIT_ANOMALY", "More than 4 drivers per power unit", 15),
     ("Census", "YOUNG_AUTHORITY_180D", "USDOT added or authority first granted 91–179 days ago", 12),
     ("Census", "MISSING_MCS150", "No MCS-150 filing date on record", 12),
