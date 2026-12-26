@@ -24,6 +24,7 @@ from app.config import Settings
 from app.db import Database
 from app.fmcsa import (
     FMCSAClient,
+    FMCSAUpstreamError,
     build_carrier_response,
     derive_operating_status,
     normalize_carrier,
@@ -555,7 +556,12 @@ def test_live_benchmark_oos_carriers_are_critical() -> None:
         finally:
             await fmcsa.aclose()
 
-    for resp in asyncio.run(run()):
+    try:
+        responses = asyncio.run(run())
+    except FMCSAUpstreamError as exc:
+        # The backup census lists active carriers only, so these two need az4n-8mr2.
+        pytest.skip(f"az4n-8mr2 unavailable during live test: {exc}")
+    for resp in responses:
         if resp.datasets.out_of_service != "ok":
             pytest.skip("p2mt-9ige unavailable during live test")
         if not resp.out_of_service.in_effect:

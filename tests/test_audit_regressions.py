@@ -205,7 +205,9 @@ def _client_with_transport_error() -> tuple[TestClient, Database]:
     def handler(request: httpx.Request) -> httpx.Response:
         raise httpx.RemoteProtocolError("Server disconnected", request=request)
 
-    settings = Settings(database_path=":memory:", fmcsa_max_retries=1)
+    settings = Settings(
+        database_path=":memory:", fmcsa_max_retries=1, census_fallback_retry_seconds=0.0
+    )
     db = Database(":memory:")
     fmcsa = FMCSAClient(
         settings, db, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))

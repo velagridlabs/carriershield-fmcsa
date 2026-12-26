@@ -25,6 +25,8 @@ from typing import Any
 
 SMS_CENSUS_DATASET = "kjg3-diqy"
 PRIMARY_CENSUS_DATASET = "az4n-8mr2"
+# Marker value on a search row served from CarrierShield's own saved records.
+SAVED_RECORD_SOURCE = "saved"
 # Marker key on a census row that came from the SMS census (never sent upstream).
 FALLBACK_SOURCE_KEY = "_census_source"
 FALLBACK_SOURCE_LABEL = (
@@ -192,6 +194,26 @@ def is_fallback_row(raw: dict[str, Any] | None) -> bool:
     return bool(raw) and raw.get(FALLBACK_SOURCE_KEY) == SMS_CENSUS_DATASET  # type: ignore[union-attr]
 
 
+def mark_saved_row(raw: dict[str, Any]) -> dict[str, Any]:
+    return {**raw, FALLBACK_SOURCE_KEY: SAVED_RECORD_SOURCE}
+
+
+def search_source_note(sources: set[str]) -> str | None:
+    """Says where search results came from when the full census did not answer."""
+    if SMS_CENSUS_DATASET in sources:
+        return (
+            "FMCSA's full census (az4n-8mr2) did not answer, so results come from FMCSA's monthly "
+            "census of active carriers (kjg3-diqy). Inactive carriers are not in it, and no LOW "
+            "verdict is given from it."
+        )
+    if SAVED_RECORD_SOURCE in sources:
+        return (
+            "FMCSA's census did not answer, so results come only from records CarrierShield "
+            "saved earlier. Other carriers may match too."
+        )
+    return None
+
+
 def _wait_phrase(retry_after: float | None) -> str:
     if retry_after is None or retry_after <= 0:
         return "in a few minutes"
@@ -215,6 +237,12 @@ def census_unavailable_message(
     head = "FMCSA's carrier census on data.transportation.gov " + (
         "is rate-limiting requests right now" if throttled else "is not answering right now"
     )
+    if fallback == "absent" and not dot_number:
+        return (
+            f"{head}. No active carrier in FMCSA's monthly census matches this search; an "
+            "inactive carrier would not be listed there, so CarrierShield cannot confirm that "
+            f"none exists until the full census answers. Please try again {_wait_phrase(retry_after)}."
+        )
     if fallback == "absent":
         return (
             f"{head}. {subject} is not in FMCSA's monthly census of active carriers either, "

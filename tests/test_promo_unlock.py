@@ -602,7 +602,9 @@ class TestBatchDeadline:
     def test_single_lookup_keeps_its_upstream_error(self) -> None:
         from app.fmcsa import FMCSAUpstreamError
 
-        fmcsa = _client(lambda r: httpx.Response(503), fmcsa_max_retries=1)
+        fmcsa = _client(
+            lambda r: httpx.Response(503), fmcsa_max_retries=1, census_fallback_retry_seconds=0.0
+        )
         with pytest.raises(FMCSAUpstreamError):
             asyncio.run(fmcsa.get_carrier(CLEAN))
 

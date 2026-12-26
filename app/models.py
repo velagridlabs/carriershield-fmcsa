@@ -427,7 +427,11 @@ class SearchResultItem(BaseModel):
     total_drivers: int = 0
     add_date: str | None = None
     risk_score: int
-    risk_level: Literal["LOW", "MODERATE", "HIGH", "CRITICAL"]
+    # INCOMPLETE only on a row from the backup census, where LOW is withheld.
+    risk_level: RiskLevel
+    # Set when the full census did not answer: "kjg3-diqy" (FMCSA's monthly census of
+    # active carriers) or "saved" (a record CarrierShield stored earlier).
+    source: str | None = None
     # None = the p2mt-9ige check did not answer for this result (not "no order").
     out_of_service: bool | None = None
     out_of_service_date: str | None = None
@@ -448,6 +452,8 @@ class SearchResponse(BaseModel):
     did_you_mean: str | None = None
     # How an identifier search was read, when it could mean more than one carrier.
     match_note: str | None = None
+    # Where the results came from when the full census did not answer.
+    source_note: str | None = None
     disclaimer: str
 
 

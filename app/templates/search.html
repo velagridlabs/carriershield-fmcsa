@@ -44,6 +44,9 @@
           {% else %}
           <p class="section-sub">Open any USDOT for the full risk breakdown.</p>
           {% endif %}
+          {% if search_response.source_note %}
+          <p class="section-sub" data-source-note>{{ search_response.source_note }}</p>
+          {% endif %}
         </div>
       </div>
 

@@ -147,6 +147,12 @@ class Settings:
     census_fallback_url: str = DEFAULT_CENSUS_FALLBACK_URL
     census_429_pause_seconds: float = 30.0
     census_429_max_pause_seconds: float = 900.0
+    # One user lookup or search: seconds for the census with its retries, then for the
+    # fallback, whose HTTP 5xx answers are retried (the portal fails in short bursts).
+    census_lookup_deadline_seconds: float = 12.0
+    census_fallback_deadline_seconds: float = 25.0
+    census_fallback_max_attempts: int = 8
+    census_fallback_retry_seconds: float = 0.4
     trust_proxy_headers: bool = True
     log_level: str = "INFO"
     # Supplemental FMCSA datasets fetched in parallel on single-carrier lookups.

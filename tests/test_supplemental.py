@@ -948,7 +948,8 @@ class TestSQLiteCache:
         fmcsa = _client_for(db, failing, counter, supplemental_retry_seconds=3600)
         assert asyncio.run(fmcsa.get_carrier("871751")).datasets.insurance == "unavailable"
         assert asyncio.run(fmcsa.get_carrier("871751")).datasets.insurance == "unavailable"
-        assert counter["supplemental"] == 7  # inside retry window: no refetch
+        # 7 requests + 2 quick repeats of the 503; inside the retry window: no refetch.
+        assert counter["supplemental"] == 9
 
         healed = _client_for(db, SUPPLEMENTAL, counter, supplemental_retry_seconds=0)
         resp = asyncio.run(healed.get_carrier("871751"))

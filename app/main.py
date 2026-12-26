@@ -28,13 +28,16 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from app import __version__
 from app.alerts import WebhookURLError, validate_webhook_url
 from app.api_keys import ApiKeyRecord, ApiKeyStore
+from app.census_fallback import search_source_note
 from app.config import Settings, get_settings
+from app.crawlers import ASSISTANT_AGENTS, is_crawler
 from app.db import Database, TokenBucketRateLimiter, hash_ip
 from app.field_study import DEFAULT_PRESET, presets_for, tiers_attr, void_codes_attr
 from app.field_study import RULES as FIELD_RULES
 from app.fmcsa import (
     FMCSAClient,
     FMCSANotFoundError,
+    FMCSASavedOnlyError,
     FMCSAUpstreamError,
     FMCSAValidationError,
     validate_dot_number,
@@ -578,6 +581,10 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return key
 
+    def _saved_only(request: Request) -> bool:
+        """Known crawlers are answered from saved records and never trigger an FMCSA request."""
+        return is_crawler(request.headers.get("user-agent"))
+
     def _limit_api(request: Request, bucket: str) -> None:
         key = _api_key(request)
         rpm = cfg.rate_limit_pro_api_rpm if key else cfg.rate_limit_api_rpm
@@ -656,8 +663,12 @@ def create_app(
     )
     async def api_get_carrier(dot_number: str, request: Request) -> CarrierResponse:
         _limit_api(request, "api_carrier")
+        saved_only = _saved_only(request)
         try:
-            return await client.get_carrier(await client.resolve_identifier(dot_number))
+            return await client.get_carrier(
+                await client.resolve_identifier(dot_number, saved_only=saved_only),
+                saved_only=saved_only,
+            )
         except FMCSAValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FMCSANotFoundError as exc:
@@ -676,7 +687,9 @@ def create_app(
     ) -> SearchResponse:
         _limit_api(request, "api_search")
         try:
-            items, cached = await client.search_carriers(q, state=state, limit=limit)
+            items, cached = await client.search_carriers(
+                q, state=state, limit=limit, saved_only=_saved_only(request)
+            )
             clean_state = state.strip().upper() if state and state.strip() else None
             did_you_mean, match_note = _identifier_match_note(
                 extract_search_identifier(q),
@@ -692,6 +705,7 @@ def create_app(
                 results=items,
                 did_you_mean=did_you_mean,
                 match_note=match_note,
+                source_note=search_source_note({i.source for i in items if i.source}),
                 disclaimer=RISK_DISCLAIMER,
             )
         except FMCSAValidationError as exc:
@@ -704,6 +718,8 @@ def create_app(
     )
     async def api_batch_carriers(payload: BatchRequest, request: Request) -> BatchResponse:
         key = _api_key(request)
+        if key is None and _saved_only(request):
+            raise _upstream_unavailable(FMCSASavedOnlyError())
         _enforce_rate_limit(
             request,
             "api_batch",
@@ -960,12 +976,14 @@ def create_app(
     def _usdot_hidden_by_state(
         q: str, state: str | None, items: list[SearchResultItem]
     ) -> bool:
-        """Bare digits whose USDOT exists (the search just cached it) but outside ``state``."""
+        """Bare digits whose USDOT exists (the search just read it) but outside ``state``."""
         ident = extract_search_identifier(q)
         if not state or ident is None or ident.kind != "dot":
             return False
         if any(i.dot_number == ident.number for i in items):
             return False
+        if client.backup_row(ident.number) is not None:
+            return True
         return database.get_cached_carrier(
             ident.number, ttl_seconds=int(cfg.cache_ttl_hours * 3600), allow_stale=True
         ) is not None
@@ -992,7 +1010,9 @@ def create_app(
         did_you_mean: str | None = None
         status_code = 200
         try:
-            items, cached = await client.search_carriers(cleaned_q, state=state, limit=20)
+            items, cached = await client.search_carriers(
+                cleaned_q, state=state, limit=20, saved_only=_saved_only(request)
+            )
             clean_state = state.strip().upper() if state and state.strip() else None
             if ident is not None:
                 usdot_hit = any(i.matched_on == f"USDOT {ident.number}" for i in items)
@@ -1019,6 +1039,7 @@ def create_app(
                 results=items,
                 did_you_mean=did_you_mean,
                 match_note=match_note,
+                source_note=search_source_note({i.source for i in items if i.source}),
                 disclaimer=RISK_DISCLAIMER,
             )
         except FMCSAValidationError as exc:
@@ -1054,12 +1075,14 @@ def create_app(
         try:
             if ident is not None and ident.kind == "docket":
                 # /carrier/MC-133655 -> the carrier holding that docket (302: it can change).
-                resolved_dot = await client.resolve_identifier(dot_number)
+                resolved_dot = await client.resolve_identifier(
+                    dot_number, saved_only=_saved_only(request)
+                )
                 return RedirectResponse(url=f"/carrier/{resolved_dot}", status_code=302)
             normalized_dot = validate_dot_number(dot_number)
             if dot_number != normalized_dot:
                 return RedirectResponse(url=f"/carrier/{normalized_dot}", status_code=301)
-            result = await client.get_carrier(normalized_dot)
+            result = await client.get_carrier(normalized_dot, saved_only=_saved_only(request))
         except FMCSAValidationError as exc:
             return _render_error(
                 request,
@@ -1152,6 +1175,8 @@ def create_app(
             parts.append(parse_batch_text(raw.decode("utf-8-sig", errors="replace")))
         parsed = merge_batches(*parts)
         error_message: str | None = _batch_input_error(parsed)
+        if _saved_only(request):
+            raise _upstream_unavailable(FMCSASavedOnlyError())
         batch_response: BatchResponse | None = None
         status_code = 422 if error_message else 200
 
@@ -1402,6 +1427,12 @@ def create_app(
             # Free-text search pages are an unbounded crawl space that proxies FMCSA;
             # crawlers reach every carrier through the hubs and sitemap shards instead.
             "Disallow: /search\n"
+            # The JSON API answers with live FMCSA lookups; carrier pages hold the same data.
+            "Disallow: /api/\n"
+            # Fetches a person asked an assistant for may use the API (see /llms.txt).
+            + "\n"
+            + "".join(f"User-agent: {name}\n" for name in ASSISTANT_AGENTS)
+            + "Allow: /\nDisallow: /api/v1/leads\nDisallow: /search\n"
             f"\nSitemap: {cfg.public_base_url}/sitemap-index.xml\n"
             f"Sitemap: {cfg.public_base_url}/sitemap.xml\n"
         )

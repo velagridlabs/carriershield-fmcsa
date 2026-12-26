@@ -24,11 +24,13 @@ import httpx
 from pydantic import ValidationError
 
 from app.census_fallback import (
+    FALLBACK_SOURCE_KEY,
     FALLBACK_SOURCE_LABEL,
     MAX_INLINE_RETRY_AFTER_SECONDS,
     SocrataCooldown,
     census_unavailable_message,
     is_fallback_row,
+    mark_saved_row,
     parse_retry_after,
     sms_row_to_census,
 )
@@ -95,6 +97,19 @@ class FMCSACensusUnavailableError(FMCSAUpstreamError):
         self.throttled = throttled
 
 
+class FMCSASavedOnlyError(FMCSAUpstreamError):
+    """A crawler asked for something that is not in the saved records."""
+
+    retry_after = 86400.0
+
+    def __init__(self) -> None:
+        super().__init__(
+            "This record is not in CarrierShield's saved records. Automated crawlers are served "
+            "saved records only, so nothing was looked up. This does not mean the carrier does "
+            "not exist."
+        )
+
+
 class SupplementalUnavailableError(RuntimeError):
     """A supplemental dataset request failed; the dataset is reported as unavailable."""
 
@@ -132,6 +147,11 @@ FALLBACK_MEMO_SECONDS = 900.0
 FALLBACK_MEMO_MAX = 2000
 
 # ASCII digits only: \d would also accept Unicode digits that Socrata rejects.
+# Attempts at the SMS census for the uncached part of a batch, which must stay quick.
+BATCH_FALLBACK_ATTEMPTS = 3
+# Attempts at one supplemental dataset while the portal answers a quick HTTP 503.
+SUPPLEMENTAL_503_ATTEMPTS = 3
+
 DOT_RE = re.compile(r"^[0-9]{1,9}$")
 SEARCH_WHITELIST_RE = re.compile(r"^[A-Za-z0-9 &.,\-/']+$")
 # Comment/statement tokens only. SQL keywords are NOT blocked: real carriers are named
@@ -334,6 +354,9 @@ def escape_soql_literal(value: str) -> str:
     return value.replace("'", "''")
 
 
+ACTIVE_FIRST_SOQL = "case(status_code = 'A', 0, true, 1)"
+
+
 def build_search_params(
     q: str,
     state: str | None = None,
@@ -355,7 +378,7 @@ def build_search_params(
         return params
 
     soql_lit = escape_soql_literal(clean_q.upper())
-    active_first = "case(status_code = 'A', 0, true, 1)"
+    active_first = ACTIVE_FIRST_SOQL
     if mode == "fulltext":
         params = {"$q": clean_q, "$order": f"{active_first}, dot_number", "$limit": str(bounded_limit)}
         if clean_state:
@@ -379,6 +402,16 @@ def build_search_params(
     )
     order = f"{active_first}, case({exact}, 0, {whole_word}, 1, true, 2), dot_number"
     return {"$where": where_clause, "$order": order, "$limit": str(bounded_limit)}
+
+
+def build_sms_search_params(
+    q: str, state: str | None = None, limit: int = 20, *, mode: str = "prefix"
+) -> dict[str, str]:
+    """``build_search_params`` for the SMS census: no status column, text USDOT numbers."""
+    params = build_search_params(q, state, limit, mode=mode)
+    order = params["$order"].replace(f"{ACTIVE_FIRST_SOQL}, ", "", 1)
+    params["$order"] = order.replace("dot_number", "dot_number::number")
+    return params
 
 
 def rank_search_rows(rows: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
@@ -1369,6 +1402,9 @@ class FMCSAClient:
         self._fallback_memo: dict[
             str, tuple[float, float, dict[str, Any], SupplementalData]
         ] = {}
+        # USDOT -> (expires at, monotonic; SMS census row), so that opening a search result
+        # does not depend on the fallback answering a second time.
+        self._sms_rows: dict[str, tuple[float, dict[str, Any]]] = {}
 
     def _create_client(self) -> httpx.AsyncClient:
         headers = {
@@ -1518,62 +1554,133 @@ class FMCSAClient:
         return await asyncio.wait_for(self._client.get(url, params=params, timeout=timeout), left)
 
     async def _fallback_census_rows(
-        self, dots: list[str], *, deadline: Deadline | None = None
+        self, dots: list[str], *, deadline: Deadline | None = None, attempts: int | None = None
     ) -> dict[str, dict[str, Any]] | None:
         """Census rows from FMCSA's SMS census (kjg3-diqy), mapped to az4n-8mr2 names.
 
-        One bounded attempt, honouring its own 429 pause. None when the fallback is
-        disabled, paused or did not answer; a USDOT missing from the result is not in the
-        monthly census of active carriers.
+        Honours its own 429 pause. None when the fallback is disabled, paused or did not
+        answer; a USDOT missing from the result is not in the monthly census of active
+        carriers.
         """
-        url = self.settings.census_fallback_url
-        if not url or not dots or (deadline is not None and not deadline.fits()):
-            return None
-        if self._fallback_pause.acquire() > 0:
-            return None
         # validate_dot_number: ASCII digits only, so the quoted IN list carries no SoQL.
         safe = list(dict.fromkeys(validate_dot_number(d) for d in dots))
-        params = (
-            {"dot_number": safe[0], "$limit": "5"}
-            if len(safe) == 1
+        out = {dot: row for dot in safe if (row := self.backup_row(dot)) is not None}
+        missing = [dot for dot in safe if dot not in out]
+        if not missing:
+            return out
+        rows = await self._fallback_rows(
+            {"dot_number": missing[0], "$limit": "5"}
+            if len(missing) == 1
             else {
-                "$where": "dot_number in (" + ",".join(f"'{d}'" for d in safe) + ")",
-                "$limit": str(len(safe) * 2),
-            }
+                "$where": "dot_number in (" + ",".join(f"'{d}'" for d in missing) + ")",
+                "$limit": str(len(missing) * 2),
+            },
+            deadline=deadline,
+            attempts=attempts,
         )
-        seconds = max(0.5, self.settings.supplemental_timeout_seconds)
-        try:
-            response = await asyncio.wait_for(
-                self._client.get(
-                    url, params=params, timeout=httpx.Timeout(seconds, connect=min(2.5, seconds))
-                ),
-                self._supplemental_budget(deadline),
-            )
-            if response.status_code == 429:
-                pause = self._fallback_pause.throttled(
-                    parse_retry_after(response.headers.get("Retry-After"))
-                )
-                logger.warning("Census fallback returned HTTP 429; pausing it for %.0fs", pause)
-                return None
-            if response.status_code != 200:
-                logger.warning("Census fallback returned HTTP %s", response.status_code)
-                return None
-            payload = response.json()
-        except (httpx.HTTPError, TimeoutError, ValueError) as exc:
-            logger.warning("Census fallback unavailable: %s", type(exc).__name__)
-            return None
-        if not isinstance(payload, list):
-            return None
-        self._fallback_pause.succeeded()
-        today = date.today()
-        out: dict[str, dict[str, Any]] = {}
-        for row in payload:
-            if not isinstance(row, dict):
-                continue
+        if rows is None:
+            return out or None
+        for row in rows:
             dot = _normalize_dot_text(row.get("dot_number"))
-            if dot in safe and dot not in out:
-                out[dot] = sms_row_to_census(row, today=today)
+            if dot in missing and dot not in out:
+                out[dot] = row
         return out
+
+    def backup_row(self, dot_number: str) -> dict[str, Any] | None:
+        """The SMS census row read for this USDOT in the last few minutes, if any."""
+        known = self._sms_rows.get(dot_number)
+        return known[1] if known is not None and known[0] > time.monotonic() else None
+
+    async def _fallback_rows(
+        self,
+        params: dict[str, str],
+        *,
+        deadline: Deadline | None = None,
+        attempts: int | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """SMS census rows for one query, mapped to az4n-8mr2 names; None when it did not answer."""
+        url = self.settings.census_fallback_url
+        if not url or self._fallback_pause.acquire() > 0:
+            return None
+        payload = await self._fallback_get(url, params, deadline=deadline, attempts=attempts)
+        if payload is None:
+            return None
+        today = date.today()
+        rows = [sms_row_to_census(row, today=today) for row in payload if isinstance(row, dict)]
+        now = time.monotonic()
+        if len(self._sms_rows) + len(rows) > FALLBACK_MEMO_MAX:
+            self._sms_rows = {k: v for k, v in self._sms_rows.items() if v[0] > now}
+            while self._sms_rows and len(self._sms_rows) + len(rows) > FALLBACK_MEMO_MAX:
+                del self._sms_rows[next(iter(self._sms_rows))]
+        for row in rows:
+            dot = _normalize_dot_text(row.get("dot_number"))
+            if dot:
+                self._sms_rows[dot] = (now + FALLBACK_MEMO_SECONDS, row)
+        return rows
+
+    async def _fallback_get(
+        self,
+        url: str,
+        params: dict[str, str],
+        *,
+        deadline: Deadline | None = None,
+        attempts: int | None = None,
+    ) -> list[Any] | None:
+        """GET a backup dataset, retrying HTTP 5xx and timeouts inside one budget.
+
+        The portal answers HTTP 503 in bursts (over half of all requests on 2026-12-26), and
+        a repeat a moment later usually succeeds. A 429 is not retried: it pauses the SMS census.
+        """
+        settings = self.settings
+        budget = Deadline.after(
+            settings.census_fallback_deadline_seconds
+            if deadline is None
+            else min(settings.census_fallback_deadline_seconds, deadline.remaining())
+        )
+        dataset = url.rsplit("/", 1)[-1].removesuffix(".json")
+        problem = "no time left"
+        attempts = max(1, attempts or settings.census_fallback_max_attempts)
+        for attempt in range(1, attempts + 1):
+            if not budget.fits():
+                break
+            left = budget.remaining()
+            limit = min(left, max(0.5, settings.fmcsa_timeout_seconds))
+            try:
+                response = await asyncio.wait_for(
+                    self._client.get(
+                        url, params=params, timeout=httpx.Timeout(limit, connect=min(2.5, limit))
+                    ),
+                    left,
+                )
+                if response.status_code == 200:
+                    payload = response.json()
+                    if not isinstance(payload, list):
+                        problem = "unexpected payload"
+                        break
+                    if url == settings.census_fallback_url:
+                        self._fallback_pause.succeeded()
+                    return payload
+                problem = f"HTTP {response.status_code}"
+                if response.status_code == 429:
+                    if url == settings.census_fallback_url:
+                        pause = self._fallback_pause.throttled(
+                            parse_retry_after(response.headers.get("Retry-After"))
+                        )
+                        problem = f"HTTP 429, pausing it for {pause:.0f}s"
+                    break
+                if response.status_code < 500:
+                    break
+            except (httpx.HTTPError, TimeoutError) as exc:
+                problem = type(exc).__name__
+            except ValueError:
+                problem = "invalid JSON"
+                break
+            delay = min(2.0, settings.census_fallback_retry_seconds * 2 ** (attempt - 1))
+            if attempt == attempts or not budget.fits(delay):
+                break
+            await asyncio.sleep(delay)
+        logger.warning("Backup dataset %s did not answer: %s", dataset, problem)
+        return None
 
     async def _fallback_lookup(
         self,
@@ -1773,8 +1880,10 @@ class FMCSAClient:
     # Supplemental datasets (best effort, parallel, never fatal)
     # ------------------------------------------------------------------
 
-    async def _get_supplemental_rows(self, url: str, params: dict[str, str]) -> list[dict[str, Any]]:
-        """Single bounded attempt; any non-200 (429/5xx/4xx) or bad payload => unavailable."""
+    async def _get_supplemental_rows(
+        self, url: str, params: dict[str, str], *, attempts: int = SUPPLEMENTAL_503_ATTEMPTS
+    ) -> list[dict[str, Any]]:
+        """Bounded fetch, retried on HTTP 503 only; other non-200s or a bad payload => unavailable."""
         # Batch calls are also bounded by the batch deadline, through their caller's wait_for.
         timeout = max(0.5, self.settings.supplemental_timeout_seconds)
         request_timeout = httpx.Timeout(timeout, connect=min(2.5, timeout))
@@ -1783,6 +1892,12 @@ class FMCSAClient:
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # One immediate retry for connection setup blips only; the caller's
             # asyncio.wait_for budget still bounds the total time spent.
+            response = await self._client.get(url, params=params, timeout=request_timeout)
+        for attempt in range(1, attempts):
+            if response.status_code != 503:
+                break
+            # The portal's 503s come in short bursts; the caller's budget bounds the retries.
+            await asyncio.sleep(self.settings.census_fallback_retry_seconds * attempt)
             response = await self._client.get(url, params=params, timeout=request_timeout)
         if response.status_code != 200:
             raise SupplementalUnavailableError(f"HTTP {response.status_code}")
@@ -1889,6 +2004,8 @@ class FMCSAClient:
         dot_field: str,
         dots: list[str],
         extra: dict[str, str] | None = None,
+        *,
+        attempts: int = 1,
     ) -> dict[str, list[dict[str, Any]]]:
         """One IN-list query for up to BULK_MAX_DOTS validated USDOTs, grouped by USDOT."""
         if not dots:
@@ -1905,7 +2022,7 @@ class FMCSAClient:
         if "$where" in extra:
             params["$where"] += f" AND {extra.pop('$where')}"
         params.update(extra)
-        rows = await self._get_supplemental_rows(url, params)
+        rows = await self._get_supplemental_rows(url, params, attempts=attempts)
         if len(rows) >= BULK_ROW_LIMIT:
             raise SupplementalUnavailableError("bulk result truncated")
         grouped: dict[str, list[dict[str, Any]]] = {d: [] for d in safe}
@@ -1950,9 +2067,13 @@ class FMCSAClient:
             ),
         }
         budget = self._supplemental_budget(deadline)
+        # A batch (it passes its deadline) re-checks a failed dataset per carrier instead.
+        attempts = SUPPLEMENTAL_503_ATTEMPTS if deadline is None else 1
         results = await asyncio.gather(
             *(
-                asyncio.wait_for(self._fetch_bulk(url, field, dots, extra), budget)
+                asyncio.wait_for(
+                    self._fetch_bulk(url, field, dots, extra, attempts=attempts), budget
+                )
                 for url, field, extra, _ in queries.values()
             ),
             return_exceptions=True,
@@ -2064,9 +2185,32 @@ class FMCSAClient:
         with contextlib.suppress(asyncio.CancelledError, Exception):
             await task
 
-    async def get_carrier(self, raw_dot: str) -> CarrierResponse:
-        """Fetch a single carrier by USDOT number using 12h SQLite cache."""
+    def _lookup_deadline(self) -> Deadline:
+        """Census budget of one user lookup or search; the fallback has its own after it."""
+        return Deadline.after(self.settings.census_lookup_deadline_seconds)
+
+    async def get_carrier(self, raw_dot: str, *, saved_only: bool = False) -> CarrierResponse:
+        """Fetch a single carrier by USDOT number using 12h SQLite cache.
+
+        ``saved_only`` (crawlers): the saved record of any age, or FMCSASavedOnlyError.
+        Nothing is requested upstream.
+        """
         dot_number = validate_dot_number(raw_dot)
+
+        if saved_only:
+            saved = self.db.get_cached_carrier(
+                dot_number, ttl_seconds=self._ttl_seconds, allow_stale=True
+            )
+            if saved is None:
+                raise FMCSASavedOnlyError()
+            return self._respond(
+                saved.raw_record,
+                cached=True,
+                stale=saved.stale,
+                fetched_at=saved.fetched_at,
+                supplemental=load_supplemental(saved.supplemental),
+                source="lookup",
+            )
 
         cached = self.db.get_cached_carrier(dot_number, ttl_seconds=self._ttl_seconds)
         if cached is not None:
@@ -2085,7 +2229,9 @@ class FMCSAClient:
             self.fetch_supplemental(dot_number)
         )
         try:
-            rows = await self._request_socrata({"dot_number": dot_number, "$limit": "1"})
+            rows = await self._request_socrata(
+                {"dot_number": dot_number, "$limit": "1"}, deadline=self._lookup_deadline()
+            )
         except FMCSAUpstreamError as exc:
             stale = self.db.get_cached_carrier(
                 dot_number,
@@ -2143,7 +2289,9 @@ class FMCSAClient:
                 missing.append(ident)
         if not missing:
             return out, True
-        rows = await self._request_socrata(build_docket_params(missing), deadline=deadline)
+        rows = await self._request_socrata(
+            build_docket_params(missing), deadline=deadline or self._lookup_deadline()
+        )
         for ident in missing:
             ranked = rank_docket_rows(rows, ident)
             out[ident.label] = ranked
@@ -2154,26 +2302,96 @@ class FMCSAClient:
                 self._store_record(row)
         return out, False
 
-    async def resolve_identifier(self, raw: str) -> str:
+    async def _fallback_docket_dots(self, ident: Identifier) -> list[str]:
+        """USDOT numbers holding a docket per FMCSA's authority file (inys-ebih), best first.
+
+        Used when the census did not answer. The file covers only part of carriers, so an
+        empty list means "could not be checked", never "not listed".
+        """
+        if not self.settings.census_fallback_url or not self.settings.supplemental_enabled:
+            return []
+        if ident.prefix not in DOCKET_PREFIXES or not DOCKET_DIGITS_RE.match(ident.number):
+            return []
+        values = {ident.number, ident.number.zfill(6), ident.number.zfill(7)}
+        quoted = ",".join(f"'{ident.prefix}{v}'" for v in sorted(values))
+        rows = await self._fallback_get(
+            self.settings.socrata_authority_url,
+            {"$where": f"docket_number in ({quoted})", "$limit": str(AUTHORITY_ROW_LIMIT)},
+        )
+        active: dict[str, bool] = {}
+        for row in rows or []:
+            dot = _normalize_dot_text(row.get("usdot_number")) if isinstance(row, dict) else ""
+            if dot and dot != "0" and DOT_RE.match(dot):
+                held = str(row.get("op_auth_status") or "").strip().upper() == "ACTIVE"
+                active[dot] = active.get(dot, False) or held
+        return sorted(active, key=lambda dot: (not active[dot], -int(dot)))
+
+    async def _docket_rows(self, ident: Identifier) -> tuple[list[dict[str, Any]], bool]:
+        """Census rows for one docket, from the backup datasets when the census is down."""
+        try:
+            matches, cached = await self.resolve_dockets([ident])
+            return matches.get(ident.label) or [], cached
+        except FMCSAUpstreamError:
+            dots = await self._fallback_docket_dots(ident)
+            rows = [row for dot in dots[:5] if (row := await self._backup_census_row(dot))]
+            if not rows:
+                raise
+            return rows, False
+
+    async def _backup_census_row(self, dot: str) -> dict[str, Any] | None:
+        """Saved census row of any age, else the SMS census row, else None."""
+        saved = self.db.get_cached_carrier(dot, ttl_seconds=self._ttl_seconds, allow_stale=True)
+        if saved is not None:
+            return mark_saved_row(saved.raw_record)
+        return (await self._fallback_census_rows([dot]) or {}).get(dot)
+
+    async def resolve_identifier(self, raw: str, *, saved_only: bool = False) -> str:
         """USDOT number for a messy USDOT or docket input. Bare digits are a USDOT number."""
         ident = parse_identifier(raw) if isinstance(raw, str) else None
         if ident is None:
             return validate_dot_number(raw)  # raises with the usual message
         if ident.kind == "dot":
             return validate_dot_number(ident.number)
-        matches, _ = await self.resolve_dockets([ident])
-        ranked = matches.get(ident.label) or []
+        if saved_only:
+            ranked = [row for row, _ in self._saved_identifier_rows(ident)]
+        else:
+            ranked, _ = await self._docket_rows(ident)
         if not ranked:
             raise FMCSANotFoundError(
                 f"{ident.label} is not listed on any carrier in FMCSA public records."
             )
         return validate_dot_number(_normalize_dot_text(ranked[0].get("dot_number")))
 
+    def _saved_identifier_rows(self, ident: Identifier) -> list[tuple[dict[str, Any], str]]:
+        """Rows for an identifier from saved data only; FMCSASavedOnlyError when there are none."""
+        if ident.kind == "docket":
+            rows = self.db.get_cached_search(
+                f"#DOCKET|{ident.label}", ttl_seconds=self._search_ttl_seconds
+            )
+        else:
+            saved = self.db.get_cached_carrier(
+                ident.number, ttl_seconds=self._ttl_seconds, allow_stale=True
+            )
+            rows = [saved.raw_record] if saved is not None else None
+        if rows is None:
+            raise FMCSASavedOnlyError()
+        label = ident.label if ident.kind == "docket" else f"USDOT {ident.number}"
+        return [(row, label) for row in rows]
+
     async def _census_row(self, dot: str) -> tuple[dict[str, Any] | None, bool]:
         cached = self.db.get_cached_carrier(dot, ttl_seconds=self._ttl_seconds)
         if cached is not None:
             return cached.raw_record, True
-        rows = await self._request_socrata({"dot_number": validate_dot_number(dot), "$limit": "1"})
+        try:
+            rows = await self._request_socrata(
+                {"dot_number": validate_dot_number(dot), "$limit": "1"},
+                deadline=self._lookup_deadline(),
+            )
+        except FMCSAUpstreamError:
+            backup = await self._backup_census_row(dot)
+            if backup is None:
+                raise
+            return backup, False
         if not rows:
             return None, False
         self._store_record(rows[0])
@@ -2189,14 +2407,14 @@ class FMCSAClient:
         A failed USDOT lookup raises; a failed docket lookup only drops the docket matches.
         """
         if ident.kind == "docket":
-            matches, cached = await self.resolve_dockets([ident])
-            return [(row, ident.label) for row in matches.get(ident.label) or []], cached
+            rows, cached = await self._docket_rows(ident)
+            return [(row, ident.label) for row in rows], cached
 
         want_docket = not ident.explicit and len(ident.number) <= MAX_DOCKET_DIGITS
         docket = Identifier("docket", ident.number, prefix="MC", explicit=False)
         dot_task = asyncio.create_task(self._census_row(ident.number))
         docket_task = (
-            asyncio.create_task(self.resolve_dockets([docket])) if want_docket else None
+            asyncio.create_task(self._docket_rows(docket)) if want_docket else None
         )
         try:
             row, cached = await dot_task
@@ -2209,12 +2427,12 @@ class FMCSAClient:
             out.append((row, f"USDOT {ident.number}"))
         if docket_task is not None:
             try:
-                matches, docket_cached = await docket_task
+                docket_rows, docket_cached = await docket_task
             except (FMCSAUpstreamError, FMCSAValidationError) as exc:
                 logger.info("Docket fallback for %s unavailable: %s", ident.number, exc)
             else:
                 cached = cached and docket_cached
-                for match in matches.get(docket.label) or []:
+                for match in docket_rows:
                     if _normalize_dot_text(match.get("dot_number")) != ident.number:
                         out.append((match, docket.label))
         return out, cached
@@ -2402,7 +2620,11 @@ class FMCSAClient:
             # Then the SMS census fallback (one IN-list query); a USDOT it does not list
             # is still "not checked", never "not found". Its rows are never cached.
             backup = (
-                await self._fallback_census_rows(uncached, deadline=deadline) if uncached else None
+                await self._fallback_census_rows(
+                    uncached, deadline=deadline, attempts=BATCH_FALLBACK_ATTEMPTS
+                )
+                if uncached
+                else None
             ) or {}
             for dot in uncached:
                 if dot in backup:
@@ -2676,17 +2898,23 @@ class FMCSAClient:
         *,
         state: str | None = None,
         limit: int = 20,
+        saved_only: bool = False,
     ) -> tuple[list[SearchResultItem], bool]:
         """Search FMCSA carriers by USDOT, MC/MX/FF docket or company name with safe SoQL.
 
         Messy identifiers (``USDOT#123``, ``MC-456``, ``"123","ACME LLC"``) are recognized
         before name sanitization and looked up exactly; anything else is a name search.
+        ``saved_only`` (crawlers) answers from saved data or raises FMCSASavedOnlyError.
         """
         ident = extract_search_identifier(q) if isinstance(q, str) else None
         if ident is not None:
             clean_state = validate_state_code(state)
             bounded_limit = max(1, min(50, int(limit)))
-            pairs, cached = await self._identifier_rows(ident)
+            pairs, cached = (
+                (self._saved_identifier_rows(ident), True)
+                if saved_only
+                else await self._identifier_rows(ident)
+            )
             if clean_state:
                 pairs = [
                     (row, label)
@@ -2694,7 +2922,7 @@ class FMCSAClient:
                     if str(row.get("phy_state") or "").strip().upper() == clean_state
                 ]
             pairs = pairs[:bounded_limit]
-            items = await self._search_items([row for row, _ in pairs])
+            items = await self._search_items([row for row, _ in pairs], saved_only=saved_only)
             for item, (_, label) in zip(items, pairs):
                 item.matched_on = label
             return items, cached
@@ -2709,17 +2937,25 @@ class FMCSAClient:
             ttl_seconds=self._search_ttl_seconds,
         )
         if cached_rows is not None:
-            return await self._search_items(rank_search_rows(cached_rows, clean_q)), True
+            ranked = rank_search_rows(cached_rows, clean_q)
+            return await self._search_items(ranked, saved_only=saved_only), True
+        if saved_only:
+            raise FMCSASavedOnlyError()
 
         params = build_search_params(clean_q, clean_state, bounded_limit, mode="prefix")
-        rows = await self._request_socrata(params)
+        deadline = self._lookup_deadline()
+        try:
+            rows = await self._request_socrata(params, deadline=deadline)
 
-        # If a company name prefix query yields nothing, fall back to parameterized Socrata $q
-        if not rows and not DOT_RE.match(clean_q):
-            fallback_params = build_search_params(
-                clean_q, clean_state, bounded_limit, mode="fulltext"
-            )
-            rows = await self._request_socrata(fallback_params)
+            # If a company name prefix query yields nothing, fall back to parameterized Socrata $q
+            if not rows and not DOT_RE.match(clean_q):
+                fallback_params = build_search_params(
+                    clean_q, clean_state, bounded_limit, mode="fulltext"
+                )
+                rows = await self._request_socrata(fallback_params, deadline=deadline)
+        except FMCSAUpstreamError as exc:
+            backup = await self._fallback_name_rows(clean_q, clean_state, bounded_limit, exc)
+            return await self._search_items(backup), False
 
         rows = rank_search_rows(rows, clean_q)
         # Warm carrier cache for returned rows so clicking a search result is instant
@@ -2730,7 +2966,44 @@ class FMCSAClient:
         self.db.upsert_search_cache(cache_key, rows, max_age_seconds=self._search_ttl_seconds)
         return await self._search_items(rows), False
 
-    async def _search_items(self, rows: list[dict[str, Any]]) -> list[SearchResultItem]:
+    async def _fallback_name_rows(
+        self, clean_q: str, state: str | None, limit: int, error: FMCSAUpstreamError
+    ) -> list[dict[str, Any]]:
+        """Name matches when the census did not answer: the SMS census, else saved records.
+
+        Never cached. Raises when neither has a match, because an inactive carrier would be
+        missing from both: "no match" cannot be told from "not checked".
+        """
+        budget = Deadline.after(self.settings.census_fallback_deadline_seconds)
+        rows: list[dict[str, Any]] | None = None
+        for mode in ("prefix", "fulltext"):
+            params = build_sms_search_params(clean_q, state, limit, mode=mode)
+            rows = await self._fallback_rows(params, deadline=budget)
+            if rows is None or rows:
+                break
+        if rows:
+            logger.info("Serving a name search from the SMS census fallback")
+            return rank_search_rows(rows, clean_q)
+        saved = self.db.search_saved_carriers(clean_q, state=state)
+        if saved:
+            logger.info("Serving a name search from saved records")
+            return [mark_saved_row(row) for row in rank_search_rows(saved, clean_q)[:limit]]
+        if not self.settings.census_fallback_url:
+            raise error
+        raise FMCSACensusUnavailableError(
+            census_unavailable_message(
+                None,
+                error.retry_after,
+                fallback="failed" if rows is None else "absent",
+                throttled=error.throttled,
+            ),
+            retry_after=error.retry_after,
+            throttled=error.throttled,
+        )
+
+    async def _search_items(
+        self, rows: list[dict[str, Any]], *, saved_only: bool = False
+    ) -> list[SearchResultItem]:
         """Attach OOS + authority status to search rows (cached answer first, then one bulk query)."""
         dots: list[str] = []
         for row in rows:
@@ -2748,7 +3021,7 @@ class FMCSAClient:
                 if getattr(supp, name).status == "ok":
                     known[name][dot] = getattr(supp, name)
         need = [d for d in dots if any(d not in known[name] for name in BULK_STATUS_NAMES)]
-        if need:
+        if need and not saved_only:
             for name, answers in (await self.fetch_status_bulk(need)).items():
                 known[name] = {**answers, **known[name]}
         items: list[SearchResultItem] = []
@@ -2782,6 +3055,9 @@ class FMCSAClient:
             authority_history=authority_history
             or AuthorityHistorySummary(status="unavailable"),
         )
+        if is_fallback_row(raw):
+            # Partial census record: LOW is withheld, as on the carrier page (T-067).
+            risk = apply_screening_completeness(risk, {"census": "unavailable"})
         operating = derive_operating_status(profile, oos_s, auth_s)
         status_label = (
             "Out of Service (federal order)"
@@ -2801,6 +3077,7 @@ class FMCSAClient:
             add_date=profile.add_date,
             risk_score=risk.score,
             risk_level=risk.level,
+            source=raw.get(FALLBACK_SOURCE_KEY),
             out_of_service=oos_s.in_effect if oos_s.status == "ok" else None,
             out_of_service_date=oos_s.latest_active_date if oos_s.status == "ok" else None,
             authority_status=auth_s.overall if auth_s.status == "ok" else "UNKNOWN",

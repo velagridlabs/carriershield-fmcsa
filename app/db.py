@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -811,6 +812,23 @@ class Database:
         if (now - float(row["fetched_at"])) > ttl_seconds:
             return None
         return json.loads(row["results_json"])
+
+    def search_saved_carriers(
+        self, name_prefix: str, *, state: str | None = None, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """Saved census rows of any age whose legal or DBA name starts with ``name_prefix``."""
+        escaped = re.sub(r"([\\%_])", r"\\\1", name_prefix)
+        sql = (
+            "SELECT raw_json FROM carrier_cache "
+            "WHERE (legal_name LIKE ? ESCAPE '\\' OR dba_name LIKE ? ESCAPE '\\')"
+        )
+        args: list[Any] = [f"{escaped}%", f"{escaped}%"]
+        if state:
+            sql += " AND phy_state = ?"
+            args.append(state)
+        with self._session() as conn:
+            rows = conn.execute(f"{sql} LIMIT ?", (*args, limit)).fetchall()
+        return [json.loads(row["raw_json"]) for row in rows]
 
     def upsert_search_cache(
         self,
